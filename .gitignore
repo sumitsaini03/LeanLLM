@@ -1,0 +1,9 @@
+models/
+engine/
+*.gguf
+*.bin
+*.safetensors
+*.zip
+__pycache__/
+.venv/
+*.log

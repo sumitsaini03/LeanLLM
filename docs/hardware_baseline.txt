@@ -1,0 +1,6 @@
+=== GPU Baseline ===
+name, memory.total [MiB], memory.free [MiB], driver_version, compute_cap
+NVIDIA GeForce RTX 3050 6GB Laptop GPU, 6144 MiB, 5112 MiB, 621.40, 8.6
+
+=== RAM Baseline ===
+TotalPhysicalMemory=25439199232
