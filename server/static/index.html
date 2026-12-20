@@ -1,0 +1,1380 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LEANLLM // MAXIMALIST AI INFERENCE &amp; EVAL COCKPIT</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;900&family=JetBrains+Mono:wght@400;600;700;800&display=swap');
+
+    :root {
+      --bg-void: #06070c;
+      --bg-panel: #0d1019;
+      --bg-panel-2: #121725;
+      --neon-lime: #a3ff12;
+      --neon-cyan: #00f0ff;
+      --neon-amber: #ff9f1c;
+      --neon-crimson: #ff2a5f;
+      --neon-violet: #b84dff;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: var(--bg-void);
+      color: #eef2ff;
+      background-image:
+        linear-gradient(rgba(0, 240, 255, 0.035) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(163, 255, 18, 0.03) 1px, transparent 1px);
+      background-size: 28px 28px;
+      overflow-x: hidden;
+    }
+
+    .font-mono-tech {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    }
+
+    .max-card {
+      background: linear-gradient(160deg, rgba(18, 23, 37, 0.96) 0%, rgba(10, 12, 20, 0.98) 100%);
+      border: 2px solid #242d47;
+      box-shadow: 0 0 0 1px rgba(0, 240, 255, 0.08), 0 10px 28px rgba(0, 0, 0, 0.65);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .max-card::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, var(--neon-lime), var(--neon-cyan), var(--neon-violet));
+      opacity: 0.7;
+    }
+
+    .max-card-lime { border-color: rgba(163, 255, 18, 0.55); box-shadow: 0 0 18px rgba(163, 255, 18, 0.12); }
+    .max-card-cyan { border-color: rgba(0, 240, 255, 0.55); box-shadow: 0 0 18px rgba(0, 240, 255, 0.12); }
+    .max-card-amber { border-color: rgba(255, 159, 28, 0.55); box-shadow: 0 0 18px rgba(255, 159, 28, 0.12); }
+    .max-card-crimson { border-color: rgba(255, 42, 95, 0.65); box-shadow: 0 0 18px rgba(255, 42, 95, 0.16); }
+    .max-card-violet { border-color: rgba(184, 77, 255, 0.55); box-shadow: 0 0 18px rgba(184, 77, 255, 0.12); }
+
+    .pulse-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 9999px;
+      display: inline-block;
+      animation: pulseGlow 1.5s infinite;
+    }
+
+    @keyframes pulseGlow {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.35); opacity: 0.55; }
+    }
+
+    .tab-btn {
+      transition: all 0.16s ease;
+      border: 2px solid #26304d;
+    }
+
+    .tab-btn.active {
+      background: linear-gradient(135deg, rgba(163, 255, 18, 0.18), rgba(0, 240, 255, 0.18));
+      border-color: #a3ff12;
+      color: #a3ff12;
+      box-shadow: 0 0 14px rgba(163, 255, 18, 0.25);
+    }
+
+    .pill-toggle {
+      border: 1.5px solid #2b3656;
+      transition: all 0.15s ease;
+    }
+
+    .pill-toggle.selected {
+      background: rgba(0, 240, 255, 0.18);
+      border-color: #00f0ff;
+      color: #00f0ff;
+      box-shadow: 0 0 10px rgba(0, 240, 255, 0.22);
+    }
+
+    .pill-toggle.selected-lime {
+      background: rgba(163, 255, 18, 0.18);
+      border-color: #a3ff12;
+      color: #a3ff12;
+      box-shadow: 0 0 10px rgba(163, 255, 18, 0.22);
+    }
+
+    input[type="range"] {
+      accent-color: #00f0ff;
+    }
+
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: #090b12; }
+    ::-webkit-scrollbar-thumb { background: #2a3556; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #00f0ff; }
+  </style>
+</head>
+<body class="min-h-screen text-slate-100 antialiased">
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm"></div>
+
+  <!-- Top Mission Control Header -->
+  <header class="sticky top-0 z-40 border-b-2 border-cyan-500/40 bg-[#06070c]/95 backdrop-blur-md">
+    <div class="max-w-[1520px] mx-auto px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-10 h-10 rounded-lg border-2 border-[#a3ff12] bg-[#a3ff12]/10 flex items-center justify-center shrink-0">
+          <i data-lucide="cpu" class="w-5 h-5 text-[#a3ff12]"></i>
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h1 class="font-mono-tech font-extrabold text-base sm:text-lg tracking-wider text-white uppercase truncate">
+              LEANLLM // TELEMETRY COCKPIT
+            </h1>
+            <span id="status-badge" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-mono-tech font-bold bg-amber-500/15 text-amber-300 border border-amber-500/60">
+              <span class="w-2 h-2 rounded-full bg-amber-400 inline-block"></span>
+              CONNECTING
+            </span>
+          </div>
+          <p class="font-mono-tech text-[11px] text-cyan-300/90 truncate">
+            MODEL: AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF (v6) &bull; GPU: RTX 3050 6GB (sm_86) &bull; PROXY: 127.0.0.1:8787/v1
+          </p>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="flex items-center gap-1.5 flex-wrap" aria-label="Dashboard sections">
+        <button data-tab="cockpit" class="tab-btn active px-3 py-1.5 rounded-md font-mono-tech text-xs font-bold uppercase tracking-wide flex items-center gap-1.5">
+          <i data-lucide="activity" class="w-3.5 h-3.5"></i> Cockpit
+        </button>
+        <button data-tab="eval" class="tab-btn px-3 py-1.5 rounded-md font-mono-tech text-xs font-bold uppercase tracking-wide text-slate-300 hover:text-white flex items-center gap-1.5">
+          <i data-lucide="flask-conical" class="w-3.5 h-3.5"></i> Eval &amp; Diff
+        </button>
+        <button data-tab="import" class="tab-btn px-3 py-1.5 rounded-md font-mono-tech text-xs font-bold uppercase tracking-wide text-slate-300 hover:text-white flex items-center gap-1.5">
+          <i data-lucide="terminal" class="w-3.5 h-3.5"></i> CLI &amp; Import
+        </button>
+      </nav>
+    </div>
+
+    <!-- Live Engine & Quick Action Bar -->
+    <div class="border-t border-slate-800/90 bg-[#0a0d16]">
+      <div class="max-w-[1520px] mx-auto px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="font-mono-tech text-[11px] uppercase text-slate-400 font-bold">ENGINE:</span>
+          <button id="btn-engine-llama" class="pill-toggle selected-lime px-2.5 py-1 rounded font-mono-tech text-xs font-bold">
+            llama.cpp (:8080)
+          </button>
+          <button id="btn-engine-strata" class="pill-toggle px-2.5 py-1 rounded font-mono-tech text-xs font-bold text-slate-300">
+            Strata PLE (:8095)
+          </button>
+          <span class="hidden sm:inline text-slate-600">|</span>
+          <span class="font-mono-tech text-[11px] uppercase text-slate-400 font-bold">KV CACHE:</span>
+          <button data-kv="f16" class="kv-btn pill-toggle px-2 py-1 rounded font-mono-tech text-xs font-bold text-slate-300">f16</button>
+          <button data-kv="q8_0" class="kv-btn pill-toggle selected px-2 py-1 rounded font-mono-tech text-xs font-bold">q8_0</button>
+          <button data-kv="q4_0" class="kv-btn pill-toggle px-2 py-1 rounded font-mono-tech text-xs font-bold text-slate-300">q4_0</button>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <span id="sse-badge" class="px-2 py-1 rounded border border-slate-700 bg-slate-900 font-mono-tech text-[11px] text-slate-300">
+            SSE: CONNECTING
+          </span>
+          <button id="btn-toggle-poll" class="px-2.5 py-1 rounded border border-cyan-400/70 bg-cyan-500/15 hover:bg-cyan-500/25 font-mono-tech text-xs font-bold text-cyan-300 flex items-center gap-1.5">
+            <i data-lucide="pause" class="w-3.5 h-3.5"></i> Pause Poll
+          </button>
+          <button id="btn-clear-console" class="px-3 py-1 rounded border-2 border-[#a3ff12] bg-[#a3ff12]/20 hover:bg-[#a3ff12]/30 font-mono-tech text-xs font-extrabold text-[#a3ff12] flex items-center gap-1.5">
+            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i> Clear Stream
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-[1520px] mx-auto px-3 sm:px-5 py-4 space-y-4">
+
+    <!-- ==================== TAB 1: TELEMETRY COCKPIT ==================== -->
+    <section id="tab-cockpit" class="tab-panel space-y-4">
+
+      <!-- Primary Maximalist KPI Strip (6 Dense Metric Cards) -->
+      <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+        <!-- Decode TPS -->
+        <div class="max-card max-card-lime rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-[11px] font-mono-tech text-slate-400 uppercase font-bold">
+            <span>Decode Speed</span>
+            <i data-lucide="gauge" class="w-4 h-4 text-[#a3ff12]"></i>
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-1.5">
+            <span id="kpi-decode-tps" class="font-mono-tech text-3xl font-extrabold text-[#a3ff12]">--</span>
+            <span class="font-mono-tech text-xs text-slate-400">tok/s</span>
+          </div>
+          <div id="kpi-decode-sub" class="mt-1 font-mono-tech text-[11px] text-slate-400">Peak: -- &bull; Engine offline</div>
+        </div>
+
+        <!-- Prefill TPS -->
+        <div class="max-card max-card-cyan rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-[11px] font-mono-tech text-slate-400 uppercase font-bold">
+            <span>Prefill Speed</span>
+            <i data-lucide="fast-forward" class="w-4 h-4 text-[#00f0ff]"></i>
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-1.5">
+            <span id="kpi-prefill-tps" class="font-mono-tech text-3xl font-extrabold text-[#00f0ff]">--</span>
+            <span class="font-mono-tech text-xs text-slate-400">tok/s</span>
+          </div>
+          <div id="kpi-prefill-sub" class="mt-1 font-mono-tech text-[11px] text-slate-400">Awaiting live prompt</div>
+        </div>
+
+        <!-- TTFT -->
+        <div class="max-card max-card-amber rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-[11px] font-mono-tech text-slate-400 uppercase font-bold">
+            <span>TTFT Latency</span>
+            <i data-lucide="timer" class="w-4 h-4 text-[#ff9f1c]"></i>
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-1.5">
+            <span id="kpi-ttft" class="font-mono-tech text-3xl font-extrabold text-[#ff9f1c]">--</span>
+            <span class="font-mono-tech text-xs text-slate-400">ms</span>
+          </div>
+          <div id="kpi-tpot-sub" class="mt-1 font-mono-tech text-[11px] text-slate-400">TPOT/ITL: -- ms/tok</div>
+        </div>
+
+        <!-- VRAM -->
+        <div id="card-vram" class="max-card max-card-crimson rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-[11px] font-mono-tech text-slate-400 uppercase font-bold">
+            <span>RTX 3050 VRAM</span>
+            <i data-lucide="hard-drive" class="w-4 h-4 text-[#ff2a5f]"></i>
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-1.5">
+            <span id="kpi-vram" class="font-mono-tech text-3xl font-extrabold text-white">--</span>
+            <span id="kpi-vram-total" class="font-mono-tech text-xs text-slate-400">/ 6144 MB</span>
+          </div>
+          <div class="mt-1.5 w-full h-2 rounded bg-slate-800 overflow-hidden">
+            <div id="bar-vram" class="h-full bg-gradient-to-r from-[#a3ff12] via-[#ff9f1c] to-[#ff2a5f] transition-all duration-300" style="width: 0%"></div>
+          </div>
+          <div id="kpi-vram-status" class="mt-1 font-mono-tech text-[11px] text-slate-400">Polling /api/hardware</div>
+        </div>
+
+        <!-- KV Cache -->
+        <div class="max-card max-card-violet rounded-xl p-3.5">
+          <div class="flex items-center justify-between text-[11px] font-mono-tech text-slate-400 uppercase font-bold">
+            <span>KV Cache Footprint</span>
+            <i data-lucide="layers" class="w-4 h-4 text-[#b84dff]"></i>
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-1.5">
+            <span id="kpi-kv-mb" class="font-mono-tech text-3xl font-extrabold text-[#b84dff]">--</span>
+            <span class="font-mono-tech text-xs text-slate-400">MB</span>
+          </div>
+          <div id="kpi-kv-sub" class="mt-1 font-mono-tech text-[11px] text-slate-400">32K ctx &bull; q8_0 est.</div>
+        </div>
+
+        <!-- DDR5 RAM & Tool Calls -->
+        <div class="max-card rounded-xl p-3.5 border-slate-600/80">
+          <div class="flex items-center justify-between text-[11px] font-mono-tech text-slate-400 uppercase font-bold">
+            <span>DDR5 RAM / Tools</span>
+            <i data-lucide="memory-stick" class="w-4 h-4 text-sky-400"></i>
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-1.5">
+            <span id="kpi-ram" class="font-mono-tech text-3xl font-extrabold text-sky-300">--</span>
+            <span id="kpi-ram-total" class="font-mono-tech text-xs text-slate-400">/ 24 GB</span>
+          </div>
+          <div id="kpi-tools-sub" class="mt-1 font-mono-tech text-[11px] text-slate-400">Active tool calls: 0</div>
+        </div>
+      </div>
+
+      <!-- Main Oscilloscope + Memory Stack + Engine Controls -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+
+        <!-- Left 8 cols: Live Oscilloscope & Token Stream Console -->
+        <div class="xl:col-span-8 space-y-4">
+          <div class="max-card rounded-xl p-4">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div>
+                <h2 class="font-mono-tech text-sm font-extrabold uppercase tracking-wider text-white flex items-center gap-2">
+                  <i data-lucide="activity" class="w-4 h-4 text-[#a3ff12]"></i>
+                  Live Hardware &amp; Inference Oscilloscope
+                </h2>
+                <p class="font-mono-tech text-[11px] text-slate-400">
+                  1 Hz poll (/api/hardware &amp; /api/engine/metrics) &bull; Green = Decode tok/s &bull; Amber = TTFT (ms) &bull; Cyan = GPU Util %
+                </p>
+              </div>
+              <div class="flex items-center gap-2 font-mono-tech text-xs">
+                <span id="live-gpu-temp" class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-amber-300">GPU: --&deg;C</span>
+                <span id="live-gpu-util" class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-cyan-300">UTIL: --%</span>
+                <span id="live-hw-src" class="px-2 py-0.5 rounded bg-slate-800 border border-slate-600 text-slate-300">SRC: --</span>
+              </div>
+            </div>
+            <div class="relative h-64 w-full">
+              <canvas id="oscilloscopeChart"></canvas>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="max-card rounded-xl p-4">
+              <div class="flex items-center justify-between mb-2">
+                <h3 class="font-mono-tech text-xs font-extrabold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
+                  <i data-lucide="bar-chart-3" class="w-4 h-4"></i>
+                  6144 MB VRAM Allocation (Live + Budget Est.)
+                </h3>
+                <span id="vram-margin-badge" class="font-mono-tech text-[11px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-600">
+                  -- MB FREE
+                </span>
+              </div>
+              <div class="relative h-56 w-full">
+                <canvas id="vramChart"></canvas>
+              </div>
+            </div>
+
+            <!-- Real-time qagent SSE Token Stream Console -->
+            <div class="max-card rounded-xl p-4 flex flex-col">
+              <div class="flex items-center justify-between gap-2 mb-2">
+                <h3 class="font-mono-tech text-xs font-extrabold uppercase tracking-wider text-[#a3ff12] flex items-center gap-1.5">
+                  <i data-lucide="terminal-square" class="w-4 h-4"></i>
+                  Live qagent Turn Stream (/api/events)
+                </h3>
+                <span id="stream-counter" class="font-mono-tech text-[11px] text-slate-400">idle</span>
+              </div>
+              <div id="turn-meta-bar" class="mb-2 px-2.5 py-1.5 rounded bg-[#070910] border border-slate-800 font-mono-tech text-[11px] text-cyan-300 truncate">
+                Waiting for qagent request via http://127.0.0.1:8787/v1/chat/completions ...
+              </div>
+              <pre id="token-stream-output" class="flex-1 min-h-[168px] max-h-[210px] overflow-y-auto bg-[#05060a] border border-slate-800 rounded p-2.5 font-mono-tech text-[11px] leading-relaxed text-emerald-300 whitespace-pre-wrap">// Connected to /api/events SSE bridge.
+// Send a prompt from qagent -> http://127.0.0.1:8787/v1 to watch tokens, tool calls, TTFT, and decode tok/s appear live.</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right 4 cols: Model & Eval Parameters -->
+        <div class="xl:col-span-4 max-card max-card-cyan rounded-xl p-4 space-y-4">
+          <div class="flex items-center justify-between border-b border-slate-800 pb-2.5">
+            <h2 class="font-mono-tech text-sm font-extrabold uppercase tracking-wider text-white flex items-center gap-2">
+              <i data-lucide="sliders" class="w-4 h-4 text-[#00f0ff]"></i>
+              Model &amp; Launch Parameters
+            </h2>
+            <span class="font-mono-tech text-[10px] px-2 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/50">SYNCED CLI</span>
+          </div>
+
+          <div>
+            <label class="block font-mono-tech text-[11px] font-bold uppercase text-slate-400 mb-1.5">
+              AtomicChat v6 Quantization (2-Shard GGUF)
+            </label>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button data-quant="AD-IQ4_XS" class="quant-btn pill-toggle selected-lime px-2.5 py-1.5 rounded font-mono-tech text-xs font-bold text-left">
+                AD-IQ4_XS <span class="block text-[10px] opacity-75">35.4 GB disk &bull; Best 6GB</span>
+              </button>
+              <button data-quant="AD-IQ3_S" class="quant-btn pill-toggle px-2.5 py-1.5 rounded font-mono-tech text-xs font-bold text-slate-300 text-left">
+                AD-IQ3_S <span class="block text-[10px] opacity-75">Smaller &bull; 3-bit unpack</span>
+              </button>
+              <button data-quant="AD-Q4_K_M" class="quant-btn pill-toggle px-2.5 py-1.5 rounded font-mono-tech text-xs font-bold text-slate-300 text-left">
+                AD-Q4_K_M <span class="block text-[10px] opacity-75">Higher RAM pressure</span>
+              </button>
+              <button data-quant="AD-IQ2_XS" class="quant-btn pill-toggle px-2.5 py-1.5 rounded font-mono-tech text-xs font-bold text-slate-300 text-left">
+                AD-IQ2_XS <span class="block text-[10px] opacity-75">Fastest &bull; Accuracy drop</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div class="flex justify-between font-mono-tech text-[11px] font-bold uppercase text-slate-400 mb-1">
+              <span>Context Window (-c)</span>
+              <span id="lbl-ctx" class="text-cyan-300">32,768 tokens</span>
+            </div>
+            <div class="grid grid-cols-5 gap-1">
+              <button data-ctx="8192" class="ctx-btn pill-toggle py-1 rounded font-mono-tech text-[11px] font-bold text-slate-300">8K</button>
+              <button data-ctx="16384" class="ctx-btn pill-toggle py-1 rounded font-mono-tech text-[11px] font-bold text-slate-300">16K</button>
+              <button data-ctx="32768" class="ctx-btn pill-toggle selected py-1 rounded font-mono-tech text-[11px] font-bold">32K</button>
+              <button data-ctx="65536" class="ctx-btn pill-toggle py-1 rounded font-mono-tech text-[11px] font-bold text-slate-300">64K</button>
+              <button data-ctx="131072" class="ctx-btn pill-toggle py-1 rounded font-mono-tech text-[11px] font-bold text-slate-300">128K</button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <label class="flex items-center justify-between p-2.5 rounded-lg bg-[#080a12] border border-slate-700 cursor-pointer">
+              <div>
+                <div class="font-mono-tech text-xs font-bold text-white">v6 Repair LoRA</div>
+                <div class="font-mono-tech text-[10px] text-slate-400">Rank-8 output fix</div>
+              </div>
+              <input id="chk-repair-lora" type="checkbox" checked class="w-4 h-4 accent-[#a3ff12]" />
+            </label>
+            <label class="flex items-center justify-between p-2.5 rounded-lg bg-[#080a12] border border-slate-700 cursor-pointer">
+              <div>
+                <div class="font-mono-tech text-xs font-bold text-white">Thinking Mode</div>
+                <div class="font-mono-tech text-[10px] text-slate-400">Auto Qwen4 preset</div>
+              </div>
+              <input id="chk-thinking" type="checkbox" checked class="w-4 h-4 accent-[#00f0ff]" />
+            </label>
+          </div>
+
+          <div class="space-y-2.5 pt-1 border-t border-slate-800">
+            <div>
+              <div class="flex justify-between font-mono-tech text-[11px] mb-0.5">
+                <span class="text-slate-400 uppercase font-bold">Temperature</span>
+                <span id="val-temp" class="text-[#a3ff12] font-bold">1.00</span>
+              </div>
+              <input id="rng-temp" type="range" min="0" max="1.5" step="0.05" value="1.00" class="w-full" />
+            </div>
+
+            <div>
+              <div class="flex justify-between font-mono-tech text-[11px] mb-0.5">
+                <span class="text-slate-400 uppercase font-bold">Top-P</span>
+                <span id="val-topp" class="text-cyan-300 font-bold">0.95</span>
+              </div>
+              <input id="rng-topp" type="range" min="0.50" max="1.00" step="0.01" value="0.95" class="w-full" />
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <div class="flex justify-between font-mono-tech text-[11px] mb-0.5">
+                  <span class="text-slate-400 uppercase font-bold">Top-K</span>
+                  <span id="val-topk" class="text-amber-300 font-bold">20</span>
+                </div>
+                <input id="rng-topk" type="range" min="1" max="100" step="1" value="20" class="w-full" />
+              </div>
+              <div>
+                <div class="flex justify-between font-mono-tech text-[11px] mb-0.5">
+                  <span class="text-slate-400 uppercase font-bold">Micro-Batch (-ub)</span>
+                  <span id="val-ub" class="text-violet-300 font-bold">1024</span>
+                </div>
+                <input id="rng-ub" type="range" min="256" max="2048" step="256" value="1024" class="w-full" />
+              </div>
+            </div>
+
+            <div>
+              <div class="flex justify-between font-mono-tech text-[11px] mb-0.5">
+                <span class="text-slate-400 uppercase font-bold">Presence Penalty</span>
+                <span id="val-pres" class="text-rose-300 font-bold">0.0</span>
+              </div>
+              <input id="rng-pres" type="range" min="0" max="2.0" step="0.1" value="0.0" class="w-full" />
+            </div>
+          </div>
+
+          <div id="oom-warning-box" class="hidden p-2.5 rounded-lg border-2 border-[#ff2a5f] bg-[#ff2a5f]/15 font-mono-tech text-[11px] text-rose-200">
+            <strong>OOM RISK ON RTX 3050 (6 GB):</strong> Estimated budget exceeds safe 5,650 MB ceiling. Match lower <code>-ctk</code>/<code>-ctv</code> (<code>q8_0</code> or <code>q4_0</code>) or reduce context window.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: EVAL SUITE & ENGINE DIFF ==================== -->
+    <section id="tab-eval" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="lg:col-span-7 max-card max-card-lime rounded-xl p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 class="font-mono-tech text-sm font-extrabold uppercase tracking-wider text-white">
+                llama.cpp vs Strata PLE (RTX 3050 6GB Measured / Est.)
+              </h2>
+              <p class="font-mono-tech text-[11px] text-slate-400">
+                Updates dynamically as verified proxy runs arrive in benchmarks/results.csv
+              </p>
+            </div>
+            <button id="btn-refresh-runs" class="px-3 py-1.5 rounded border-2 border-[#a3ff12] bg-[#a3ff12]/20 hover:bg-[#a3ff12]/30 font-mono-tech text-xs font-extrabold text-[#a3ff12] flex items-center gap-1.5">
+              <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Sync CSV Runs
+            </button>
+          </div>
+          <div class="relative h-72 w-full">
+            <canvas id="engineDiffChart"></canvas>
+          </div>
+        </div>
+
+        <div class="lg:col-span-5 max-card max-card-violet rounded-xl p-4 flex flex-col">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-mono-tech text-sm font-extrabold uppercase tracking-wider text-white">
+              Live Proxy Health &amp; Invariants
+            </h2>
+            <span id="eval-overall-score" class="font-mono-tech text-xs font-extrabold px-2.5 py-0.5 rounded bg-violet-500/20 text-violet-200 border border-violet-400/60">
+              READY
+            </span>
+          </div>
+          <div id="eval-tests-list" class="space-y-2 flex-1"></div>
+        </div>
+      </div>
+
+      <div class="max-card rounded-xl p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h3 class="font-mono-tech text-sm font-extrabold uppercase tracking-wider text-cyan-300">
+            Session Run Log (benchmarks/results.csv + Imported)
+          </h3>
+          <div class="flex gap-2">
+            <button id="btn-export-csv" class="px-2.5 py-1 rounded border border-cyan-500/60 bg-cyan-500/10 hover:bg-cyan-500/20 font-mono-tech text-xs font-bold text-cyan-300">
+              Export CSV
+            </button>
+            <button id="btn-export-json" class="px-2.5 py-1 rounded border border-violet-500/60 bg-violet-500/10 hover:bg-violet-500/20 font-mono-tech text-xs font-bold text-violet-300">
+              Export JSON
+            </button>
+          </div>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left font-mono-tech text-xs border-collapse">
+            <thead>
+              <tr class="border-b-2 border-slate-700 text-slate-400 uppercase text-[11px]">
+                <th class="py-2 pr-3">Engine</th>
+                <th class="py-2 pr-3">Quant</th>
+                <th class="py-2 pr-3">KV / Ctx</th>
+                <th class="py-2 pr-3">Decode tok/s</th>
+                <th class="py-2 pr-3">Prefill tok/s</th>
+                <th class="py-2 pr-3">TTFT (ms)</th>
+                <th class="py-2 pr-3">Tools</th>
+                <th class="py-2 pr-3">VRAM (MB)</th>
+                <th class="py-2">Source</th>
+              </tr>
+            </thead>
+            <tbody id="run-log-tbody" class="divide-y divide-slate-800/80"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: CLI GENERATOR & LOCAL TELEMETRY IMPORT ==================== -->
+    <section id="tab-import" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="max-card max-card-lime rounded-xl p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="font-mono-tech text-sm font-extrabold uppercase tracking-wider text-[#a3ff12]">
+              Verified Local Launch Commands
+            </h2>
+            <span class="font-mono-tech text-[10px] text-slate-400">Matched -ctk/-ctv invariant</span>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-mono-tech text-xs font-bold text-cyan-300">1. Download AtomicChat v6 Shards (store on D:\ if C:\ is tight)</span>
+              <button id="btn-copy-dl" class="px-2 py-0.5 rounded border border-slate-600 hover:border-cyan-400 font-mono-tech text-[11px] text-slate-200">Copy</button>
+            </div>
+            <pre id="cmd-download" class="bg-[#05060a] border border-slate-800 rounded p-2.5 font-mono-tech text-[11px] text-slate-200 overflow-x-auto"></pre>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-mono-tech text-xs font-bold text-[#a3ff12]">2. llama-server.exe Launch (:8080, verified build 11748 flags)</span>
+              <button id="btn-copy-llama" class="px-2 py-0.5 rounded border border-slate-600 hover:border-[#a3ff12] font-mono-tech text-[11px] text-slate-200">Copy</button>
+            </div>
+            <pre id="cmd-llama" class="bg-[#05060a] border border-slate-800 rounded p-2.5 font-mono-tech text-[11px] text-emerald-300 overflow-x-auto"></pre>
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-mono-tech text-xs font-bold text-violet-300">3. qagent Split-Screen Command (via Proxy :8787/v1)</span>
+              <button id="btn-copy-strata" class="px-2 py-0.5 rounded border border-slate-600 hover:border-violet-400 font-mono-tech text-[11px] text-slate-200">Copy</button>
+            </div>
+            <pre id="cmd-strata" class="bg-[#05060a] border border-slate-800 rounded p-2.5 font-mono-tech text-[11px] text-violet-200 overflow-x-auto"></pre>
+          </div>
+        </div>
+
+        <div class="max-card max-card-cyan rounded-xl p-4 space-y-3">
+          <div>
+            <h2 class="font-mono-tech text-sm font-extrabold uppercase tracking-wider text-cyan-300">
+              Import Manual Telemetry Logs
+            </h2>
+            <p class="font-mono-tech text-[11px] text-slate-400 mt-1">
+              Paste raw JSON from <code>llama-server</code> (<code>timings</code>), Strata <code>/v1/telemetry</code>, or Prometheus <code>/metrics</code> text—or upload <code>benchmarks/results.csv</code>.
+            </p>
+          </div>
+
+          <textarea id="import-textarea" rows="8" class="w-full bg-[#05060a] border border-slate-700 rounded p-2.5 font-mono-tech text-xs text-cyan-200 focus:outline-none focus:border-cyan-400" placeholder='Paste JSON e.g. {"engine":"llama.cpp","quant":"AD-IQ4_XS","kv":"q8_0","ctx":32768,"predicted_per_second":44.2,"prompt_per_second":318.5,"ttft_ms":410,"vram_mb":4720} or raw /metrics lines...'></textarea>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="btn-parse-import" class="px-3 py-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400 font-mono-tech text-xs font-bold text-cyan-200">
+              Parse &amp; Load Into Table
+            </button>
+            <button id="btn-load-sample-json" class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 font-mono-tech text-xs font-bold text-slate-200">
+              Insert Sample JSON
+            </button>
+            <label class="px-3 py-1.5 rounded bg-violet-500/20 hover:bg-violet-500/35 border border-violet-400 font-mono-tech text-xs font-bold text-violet-200 cursor-pointer">
+              Upload CSV / JSON
+              <input id="file-import-input" type="file" accept=".json,.csv,.txt" class="hidden" />
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const KV_KB_PER_TOK = { f16: 25.0, q8_0: 15.0, q4_0: 10.0 };
+      const QUANT_PROFILES = {
+        'AD-IQ4_XS': { gpuBaseMb: 2180, overheadMb: 420 },
+        'AD-IQ3_S':  { gpuBaseMb: 1960, overheadMb: 420 },
+        'AD-Q4_K_M': { gpuBaseMb: 2420, overheadMb: 420 },
+        'AD-IQ2_XS': { gpuBaseMb: 1720, overheadMb: 420 }
+      };
+
+      const state = {
+        engine: 'llama_cpp',
+        quant: 'AD-IQ4_XS',
+        kvType: 'q8_0',
+        ctxSize: 32768,
+        repairLora: true,
+        thinking: true,
+        temp: 1.0,
+        topP: 0.95,
+        topK: 20,
+        ubatch: 1024,
+        presencePenalty: 0.0,
+        pollActive: true,
+        peakDecode: 0,
+        activeToolCalls: 0,
+        engineOnline: false,
+        vramTotalMb: 6144,
+        ramTotalGb: 23.7,
+        lastHardware: null,
+        lastEngineMetrics: null,
+        historyLabels: [],
+        historyDecode: [],
+        historyTtft: [],
+        historyGpuUtil: [],
+        proxyRuns: [],
+        importedRuns: [],
+        pollTimer: null,
+        eventSource: null
+      };
+
+      let oscChart = null;
+      let vramChart = null;
+      let diffChart = null;
+
+      function showToast(msg, tone) {
+        const container = document.getElementById('toast-container');
+        if (!container) return;
+        const el = document.createElement('div');
+        const colors = {
+          lime: 'border-[#a3ff12] bg-[#0b1407] text-[#a3ff12]',
+          cyan: 'border-cyan-400 bg-[#061319] text-cyan-200',
+          amber: 'border-amber-400 bg-[#1a1205] text-amber-200',
+          crimson: 'border-[#ff2a5f] bg-[#1c070f] text-rose-200'
+        };
+        el.className = 'px-3.5 py-2.5 rounded-lg border-2 font-mono-tech text-xs font-bold shadow-lg ' + (colors[tone] || colors.cyan);
+        el.textContent = msg;
+        container.appendChild(el);
+        setTimeout(() => el.remove(), 3200);
+      }
+
+      function copyText(text, label) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => showToast('Copied: ' + label, 'lime')).catch(() => fallbackCopy(text, label));
+        } else {
+          fallbackCopy(text, label);
+        }
+      }
+
+      function fallbackCopy(text, label) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand('copy');
+          showToast('Copied: ' + label, 'lime');
+        } catch (e) {
+          showToast('Copy failed', 'crimson');
+        }
+        document.body.removeChild(ta);
+      }
+
+      function estimatedBudget() {
+        const q = QUANT_PROFILES[state.quant] || QUANT_PROFILES['AD-IQ4_XS'];
+        const kvMb = Math.round((state.ctxSize * KV_KB_PER_TOK[state.kvType]) / 1024);
+        const computeBufMb = Math.round(320 + (state.ubatch / 2048) * 340);
+        const loraMb = state.repairLora ? 95 : 0;
+        const weightsMb = q.gpuBaseMb + (state.engine === 'strata' ? 340 : q.overheadMb) + loraMb;
+        const osMb = 1032;
+        const estTotal = weightsMb + kvMb + computeBufMb + osMb;
+        return { weightsMb, kvMb, computeBufMb, osMb, estTotal };
+      }
+
+      function setStatusBadge(online, label) {
+        const badge = document.getElementById('status-badge');
+        if (!badge) return;
+        if (online) {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-mono-tech font-bold bg-[#a3ff12]/15 text-[#a3ff12] border border-[#a3ff12]/60';
+          badge.innerHTML = '<span class="pulse-dot bg-[#a3ff12]"></span>' + label;
+        } else {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-mono-tech font-bold bg-[#ff2a5f]/15 text-rose-300 border border-[#ff2a5f]/60';
+          badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-[#ff2a5f] inline-block"></span>' + label;
+        }
+      }
+
+      function initCharts() {
+        if (!window.Chart) return;
+        const oscEl = document.getElementById('oscilloscopeChart');
+        if (oscEl) {
+          oscChart = new Chart(oscEl.getContext('2d'), {
+            type: 'line',
+            data: {
+              labels: state.historyLabels,
+              datasets: [
+                {
+                  label: 'Decode tok/s',
+                  data: state.historyDecode,
+                  borderColor: '#a3ff12',
+                  backgroundColor: 'rgba(163, 255, 18, 0.12)',
+                  borderWidth: 2.5,
+                  tension: 0.25,
+                  fill: true,
+                  pointRadius: 2,
+                  spanGaps: true,
+                  yAxisID: 'y'
+                },
+                {
+                  label: 'GPU Util %',
+                  data: state.historyGpuUtil,
+                  borderColor: '#00f0ff',
+                  borderWidth: 1.8,
+                  borderDash: [5, 4],
+                  tension: 0.25,
+                  fill: false,
+                  pointRadius: 0,
+                  yAxisID: 'y'
+                },
+                {
+                  label: 'TTFT (ms)',
+                  data: state.historyTtft,
+                  borderColor: '#ff9f1c',
+                  borderWidth: 2,
+                  tension: 0.25,
+                  fill: false,
+                  pointRadius: 2,
+                  spanGaps: true,
+                  yAxisID: 'y1'
+                }
+              ]
+            },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              animation: { duration: 180 },
+              plugins: { legend: { labels: { color: '#cbd5e1', font: { family: 'JetBrains Mono', size: 11 } } } },
+              scales: {
+                x: { ticks: { color: '#64748b', font: { family: 'JetBrains Mono', size: 10 }, maxTicksLimit: 8 }, grid: { color: 'rgba(51, 65, 85, 0.25)' } },
+                y: { position: 'left', min: 0, suggestedMax: 100, ticks: { color: '#a3ff12', font: { family: 'JetBrains Mono', size: 10 } }, grid: { color: 'rgba(51, 65, 85, 0.28)' } },
+                y1: { position: 'right', min: 0, suggestedMax: 800, ticks: { color: '#ff9f1c', font: { family: 'JetBrains Mono', size: 10 } }, grid: { drawOnChartArea: false } }
+              }
+            }
+          });
+        }
+
+        const vramEl = document.getElementById('vramChart');
+        if (vramEl) {
+          vramChart = new Chart(vramEl.getContext('2d'), {
+            type: 'bar',
+            data: {
+              labels: ['Live Used', 'Est. Weights', 'Est. KV', 'Compute Buf', 'OS Reserve'],
+              datasets: [{
+                label: 'MB',
+                data: [0, 2600, 480, 490, 1032],
+                backgroundColor: ['#ff2a5f', '#00f0ff', '#b84dff', '#ff9f1c', '#64748b'],
+                borderColor: ['#ff2a5f', '#00f0ff', '#b84dff', '#ff9f1c', '#94a3b8'],
+                borderWidth: 2,
+                borderRadius: 5
+              }]
+            },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              plugins: { legend: { display: false } },
+              scales: {
+                x: { ticks: { color: '#cbd5e1', font: { family: 'JetBrains Mono', size: 10 } }, grid: { display: false } },
+                y: { min: 0, max: 6500, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } }, grid: { color: 'rgba(51, 65, 85, 0.28)' } }
+              }
+            }
+          });
+        }
+
+        const diffEl = document.getElementById('engineDiffChart');
+        if (diffEl) {
+          diffChart = new Chart(diffEl.getContext('2d'), {
+            type: 'bar',
+            data: {
+              labels: ['Avg Decode tok/s', 'Avg Prefill (x10)', 'Avg TTFT (x10 ms)', 'Peak VRAM (x100 MB)'],
+              datasets: [
+                { label: 'llama.cpp', data: [0, 0, 0, 0], backgroundColor: 'rgba(163, 255, 18, 0.72)', borderColor: '#a3ff12', borderWidth: 2, borderRadius: 4 },
+                { label: 'Strata PLE', data: [0, 0, 0, 0], backgroundColor: 'rgba(0, 240, 255, 0.68)', borderColor: '#00f0ff', borderWidth: 2, borderRadius: 4 }
+              ]
+            },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              plugins: { legend: { labels: { color: '#e2e8f0', font: { family: 'JetBrains Mono', size: 11 } } } },
+              scales: {
+                x: { ticks: { color: '#cbd5e1', font: { family: 'JetBrains Mono', size: 10 } }, grid: { display: false } },
+                y: { min: 0, suggestedMax: 80, ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } }, grid: { color: 'rgba(51, 65, 85, 0.28)' } }
+              }
+            }
+          });
+        }
+      }
+
+      function updateBudgetReadouts() {
+        const b = estimatedBudget();
+        document.getElementById('kpi-kv-mb').textContent = String(b.kvMb);
+        document.getElementById('kpi-kv-sub').textContent = `${state.ctxSize / 1024}K ctx • ${state.kvType} est.`;
+        const oomBox = document.getElementById('oom-warning-box');
+        if (b.estTotal > 5650) oomBox.classList.remove('hidden');
+        else oomBox.classList.add('hidden');
+        if (vramChart) {
+          const liveUsed = state.lastHardware && state.lastHardware.vram_used_mb != null ? state.lastHardware.vram_used_mb : 0;
+          vramChart.data.datasets[0].data = [liveUsed, b.weightsMb, b.kvMb, b.computeBufMb, b.osMb];
+          vramChart.update('none');
+        }
+      }
+
+      function updateCLICommands() {
+        const q = state.quant;
+        const shard1 = `D:/models/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-${q}-00001-of-00002.gguf`;
+        const loraFlag = state.repairLora ? ` \\\n  --lora D:/models/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf` : '';
+
+        document.getElementById('cmd-download').textContent =
+`export HF_HUB_ENABLE_HF_TRANSFER=1
+hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \\
+  --include "*${q}*.gguf" "*Repair-LoRA.gguf" \\
+  --local-dir D:/models/qwen4-uncensored`;
+
+        document.getElementById('cmd-llama').textContent =
+`llama-server.exe \\
+  -m ${shard1}${loraFlag} \\
+  -ngl 99 --cpu-moe -ot per_layer_token_embd=CPU \\
+  --load-mode mmap --lazy-mode on \\
+  -fa on -c ${state.ctxSize} -np 1 -ub ${state.ubatch} \\
+  -ctk ${state.kvType} -ctv ${state.kvType} \\
+  --temp ${state.temp.toFixed(2)} --top-p ${state.topP.toFixed(2)} --top-k ${state.topK} --presence-penalty ${state.presencePenalty.toFixed(1)} \\
+  --jinja --metrics --host 127.0.0.1 --port 8080`;
+
+        document.getElementById('cmd-strata').textContent =
+`# Start bridge + engine (Git Bash):
+MODEL_PATH=${shard1} KV_TYPE=${state.kvType} CTX=${state.ctxSize} bash scripts/start_all.sh
+
+# In split-screen terminal (qagent):
+cd "../lean llm"
+LEANLLM_API_BASE="http://127.0.0.1:8787/v1" cargo run --release -- --ctx ${state.ctxSize}`;
+      }
+
+      function renderHealthPanel() {
+        const hw = state.lastHardware;
+        const eng = state.lastEngineMetrics;
+        const items = [
+          {
+            name: 'Hardware Telemetry (/api/hardware)',
+            desc: hw ? `Source: ${hw.gpu_source} • ${hw.gpu_name || 'GPU'}` : 'Waiting for first poll',
+            badge: hw && hw.gpu_source !== 'unavailable' ? 'OK' : 'WARN',
+            good: !!(hw && hw.gpu_source !== 'unavailable')
+          },
+          {
+            name: 'Active Engine (' + (state.engine === 'strata' ? 'Strata :8095' : 'llama.cpp :8080') + ')',
+            desc: eng && eng.status === 'online' ? 'Responding to metric scrape' : 'Not running — start llama-server.exe or Strata',
+            badge: eng && eng.status === 'online' ? 'ONLINE' : 'OFFLINE',
+            good: !!(eng && eng.status === 'online')
+          },
+          {
+            name: 'KV Cache Match Invariant',
+            desc: `-ctk ${state.kvType} -ctv ${state.kvType} (matched)`,
+            badge: 'PASS',
+            good: true
+          },
+          {
+            name: 'qagent SSE Stream (/api/events)',
+            desc: state.eventSource && state.eventSource.readyState === 1 ? 'Listening for live turns' : 'Reconnecting to SSE bridge',
+            badge: state.eventSource && state.eventSource.readyState === 1 ? 'LIVE' : 'RETRY',
+            good: !!(state.eventSource && state.eventSource.readyState === 1)
+          },
+          {
+            name: 'Verified CSV Runs (benchmarks/results.csv)',
+            desc: `${state.proxyRuns.length} proxy-measured run(s) loaded`,
+            badge: state.proxyRuns.length > 0 ? 'RECORDED' : 'EMPTY',
+            good: state.proxyRuns.length > 0
+          }
+        ];
+        const container = document.getElementById('eval-tests-list');
+        if (!container) return;
+        container.innerHTML = '';
+        let okCount = 0;
+        items.forEach((t) => {
+          if (t.good) okCount++;
+          const cls = t.good
+            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
+            : 'bg-amber-500/20 text-amber-300 border-amber-500/50';
+          const row = document.createElement('div');
+          row.className = 'p-2.5 rounded-lg bg-[#080b13] border border-slate-700/80 flex items-center justify-between gap-2';
+          row.innerHTML = `
+            <div class="min-w-0">
+              <div class="font-mono-tech text-xs font-bold text-white truncate">${t.name}</div>
+              <div class="font-mono-tech text-[10px] text-slate-400 truncate">${t.desc}</div>
+            </div>
+            <span class="shrink-0 font-mono-tech text-xs font-extrabold px-2 py-0.5 rounded border ${cls}">${t.badge}</span>
+          `;
+          container.appendChild(row);
+        });
+        document.getElementById('eval-overall-score').textContent = `${okCount}/${items.length} OK`;
+      }
+
+      function allRuns() {
+        return [...state.proxyRuns, ...state.importedRuns];
+      }
+
+      function renderRunLog() {
+        const tbody = document.getElementById('run-log-tbody');
+        if (!tbody) return;
+        tbody.innerHTML = '';
+        const runs = allRuns();
+        if (runs.length === 0) {
+          const tr = document.createElement('tr');
+          tr.innerHTML = '<td colspan="9" class="py-6 text-center text-slate-400 font-mono-tech text-xs">No measured runs yet. Send a prompt from qagent via http://127.0.0.1:8787/v1 or import JSON/CSV.</td>';
+          tbody.appendChild(tr);
+        } else {
+          runs.forEach((r) => {
+            const tr = document.createElement('tr');
+            tr.className = 'hover:bg-slate-800/40';
+            const vramNum = r.vram_used_mb != null ? Math.round(r.vram_used_mb) : (r.vram != null ? Math.round(r.vram) : null);
+            const vramCls = vramNum != null && vramNum > 5650 ? 'text-[#ff2a5f] font-bold' : 'text-emerald-300';
+            const kvCtx = `${r.kv || '-'} / ${r.ctx ? Math.round(r.ctx / 1024) + 'K' : '-'}`;
+            const dec = r.decode_tps != null ? Number(r.decode_tps).toFixed(1) : (r.decode != null ? Number(r.decode).toFixed(1) : '--');
+            const pre = r.prefill_tps != null ? Number(r.prefill_tps).toFixed(1) : (r.prefill != null ? Number(r.prefill).toFixed(1) : '--');
+            const ttft = r.ttft_ms != null ? Math.round(r.ttft_ms) : (r.ttft != null ? Math.round(r.ttft) : '--');
+            const tools = r.tool_calls != null ? r.tool_calls : 0;
+            tr.innerHTML = `
+              <td class="py-2 pr-3 font-bold text-white">${r.engine || '-'}</td>
+              <td class="py-2 pr-3 text-cyan-300">${r.quant || '-'}</td>
+              <td class="py-2 pr-3 text-violet-300">${kvCtx}</td>
+              <td class="py-2 pr-3 text-[#a3ff12] font-bold">${dec}</td>
+              <td class="py-2 pr-3 text-sky-300">${pre}</td>
+              <td class="py-2 pr-3 text-amber-300">${ttft}</td>
+              <td class="py-2 pr-3 text-fuchsia-300">${tools}</td>
+              <td class="py-2 pr-3 ${vramCls}">${vramNum != null ? vramNum : '--'}</td>
+              <td class="py-2 text-slate-400">${r.source || 'proxy'}</td>
+            `;
+            tbody.appendChild(tr);
+          });
+        }
+
+        if (diffChart) {
+          const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
+          const pickEngine = (match) => runs.filter((r) => String(r.engine || '').toLowerCase().includes(match));
+          const ll = pickEngine('llama');
+          const st = pickEngine('strata');
+          diffChart.data.datasets[0].data = [
+            +avg(ll.map((r) => Number(r.decode_tps ?? r.decode)).filter(Number.isFinite)).toFixed(1),
+            +(avg(ll.map((r) => Number(r.prefill_tps ?? r.prefill)).filter(Number.isFinite)) / 10).toFixed(1),
+            +(avg(ll.map((r) => Number(r.ttft_ms ?? r.ttft)).filter(Number.isFinite)) / 10).toFixed(1),
+            +(Math.max(0, ...ll.map((r) => Number(r.vram_used_mb ?? r.vram)).filter(Number.isFinite)) / 100).toFixed(1)
+          ];
+          diffChart.data.datasets[1].data = [
+            +avg(st.map((r) => Number(r.decode_tps ?? r.decode)).filter(Number.isFinite)).toFixed(1),
+            +(avg(st.map((r) => Number(r.prefill_tps ?? r.prefill)).filter(Number.isFinite)) / 10).toFixed(1),
+            +(avg(st.map((r) => Number(r.ttft_ms ?? r.ttft)).filter(Number.isFinite)) / 10).toFixed(1),
+            +(Math.max(0, ...st.map((r) => Number(r.vram_used_mb ?? r.vram)).filter(Number.isFinite)) / 100).toFixed(1)
+          ];
+          diffChart.update('none');
+        }
+      }
+
+      async function pollTelemetry() {
+        if (!state.pollActive) return;
+        try {
+          const [hwRes, engRes, runsRes] = await Promise.allSettled([
+            fetch('/api/hardware', { cache: 'no-store' }),
+            fetch('/api/engine/metrics?engine=' + encodeURIComponent(state.engine), { cache: 'no-store' }),
+            fetch('/api/recent_runs?limit=40', { cache: 'no-store' })
+          ]);
+
+          let hw = null;
+          if (hwRes.status === 'fulfilled' && hwRes.value.ok) {
+            hw = await hwRes.value.json();
+            state.lastHardware = hw;
+          }
+
+          let eng = null;
+          if (engRes.status === 'fulfilled' && engRes.value.ok) {
+            eng = await engRes.value.json();
+            state.lastEngineMetrics = eng;
+          }
+
+          if (runsRes.status === 'fulfilled' && runsRes.value.ok) {
+            const data = await runsRes.value.json();
+            if (Array.isArray(data.runs)) {
+              state.proxyRuns = data.runs;
+              renderRunLog();
+            }
+          }
+
+          // Update hardware cards
+          if (hw) {
+            const used = hw.vram_used_mb != null ? Math.round(hw.vram_used_mb) : null;
+            const total = hw.vram_total_mb != null ? Math.round(hw.vram_total_mb) : 6144;
+            state.vramTotalMb = total;
+            document.getElementById('kpi-vram').textContent = used != null ? String(used) : '--';
+            document.getElementById('kpi-vram-total').textContent = `/ ${total} MB`;
+            const pct = used != null ? Math.min(100, Math.round((used / Math.max(total, 1)) * 100)) : 0;
+            document.getElementById('bar-vram').style.width = pct + '%';
+            const freeMb = used != null ? total - used : null;
+            const vramStatus = document.getElementById('kpi-vram-status');
+            const marginBadge = document.getElementById('vram-margin-badge');
+            if (freeMb != null) {
+              vramStatus.textContent = freeMb < 500 ? `LOW HEADROOM (${freeMb} MB free)` : `SAFE (${freeMb} MB free)`;
+              vramStatus.className = freeMb < 500 ? 'mt-1 font-mono-tech text-[11px] font-bold text-[#ff2a5f]' : 'mt-1 font-mono-tech text-[11px] text-emerald-400';
+              marginBadge.textContent = `${freeMb} MB FREE`;
+            }
+            document.getElementById('kpi-ram').textContent = hw.ram_used_gb != null ? hw.ram_used_gb.toFixed(1) : '--';
+            document.getElementById('kpi-ram-total').textContent = `/ ${hw.ram_total_gb != null ? hw.ram_total_gb.toFixed(1) : '24'} GB`;
+            document.getElementById('live-gpu-temp').textContent = `GPU: ${hw.gpu_temp_c != null ? Math.round(hw.gpu_temp_c) : '--'}°C`;
+            document.getElementById('live-gpu-util').textContent = `UTIL: ${hw.gpu_util_pct != null ? hw.gpu_util_pct : '--'}%`;
+            document.getElementById('live-hw-src').textContent = `SRC: ${hw.gpu_source || 'n/a'}`;
+          }
+
+          // Update engine KPIs (prefer live scrape, else last proxy run)
+          const online = !!(eng && eng.status === 'online');
+          state.engineOnline = online;
+          const latestRun = state.proxyRuns[0] || null;
+          const decodeVal = online && eng.decode_tps != null ? eng.decode_tps : (latestRun && latestRun.decode_tps != null ? latestRun.decode_tps : null);
+          const prefillVal = online && eng.prefill_tps != null ? eng.prefill_tps : (latestRun && latestRun.prefill_tps != null ? latestRun.prefill_tps : null);
+          const ttftVal = online && eng.ttft_ms != null ? eng.ttft_ms : (latestRun && latestRun.ttft_ms != null ? latestRun.ttft_ms : null);
+          const tpotVal = online && eng.tpot_ms != null ? eng.tpot_ms : (latestRun && latestRun.tpot_ms != null ? latestRun.tpot_ms : null);
+
+          if (decodeVal != null && decodeVal > state.peakDecode) state.peakDecode = decodeVal;
+          document.getElementById('kpi-decode-tps').textContent = decodeVal != null ? Number(decodeVal).toFixed(1) : '--';
+          document.getElementById('kpi-decode-sub').textContent = `Peak: ${state.peakDecode > 0 ? state.peakDecode.toFixed(1) : '--'} • ${online ? 'Live scrape' : 'Engine offline'}`;
+          document.getElementById('kpi-prefill-tps').textContent = prefillVal != null ? Number(prefillVal).toFixed(0) : '--';
+          document.getElementById('kpi-prefill-sub').textContent = online ? `Engine: ${state.engine}` : 'Last CSV or awaiting run';
+          document.getElementById('kpi-ttft').textContent = ttftVal != null ? Math.round(ttftVal) : '--';
+          document.getElementById('kpi-tpot-sub').textContent = `TPOT/ITL: ${tpotVal != null ? Number(tpotVal).toFixed(1) : '--'} ms/tok`;
+
+          if (online) setStatusBadge(true, state.engine === 'strata' ? 'STRATA ONLINE' : 'LLAMA.CPP ONLINE');
+          else setStatusBadge(false, 'ENGINE OFFLINE');
+
+          // Append live oscilloscope sample
+          const ts = new Date().toTimeString().slice(0, 8);
+          state.historyLabels.push(ts);
+          state.historyDecode.push(online && eng.decode_tps != null ? Number(eng.decode_tps) : (decodeVal != null && latestRun ? Number(decodeVal) : null));
+          state.historyTtft.push(ttftVal != null ? Math.round(ttftVal) : null);
+          state.historyGpuUtil.push(hw && hw.gpu_util_pct != null ? Number(hw.gpu_util_pct) : 0);
+          if (state.historyLabels.length > 30) {
+            state.historyLabels.shift();
+            state.historyDecode.shift();
+            state.historyTtft.shift();
+            state.historyGpuUtil.shift();
+          }
+          if (oscChart) oscChart.update('none');
+          updateBudgetReadouts();
+          renderHealthPanel();
+        } catch (err) {
+          setStatusBadge(false, 'ENGINE OFFLINE');
+        }
+      }
+
+      function connectSSE() {
+        const badge = document.getElementById('sse-badge');
+        const outEl = document.getElementById('token-stream-output');
+        const metaEl = document.getElementById('turn-meta-bar');
+        const counterEl = document.getElementById('stream-counter');
+        if (!window.EventSource) {
+          badge.textContent = 'SSE: UNSUPPORTED';
+          return;
+        }
+        try {
+          const es = new EventSource('/api/events');
+          state.eventSource = es;
+
+          es.onopen = () => {
+            badge.textContent = 'SSE: CONNECTED';
+            badge.className = 'px-2 py-1 rounded border border-[#a3ff12]/60 bg-[#a3ff12]/10 font-mono-tech text-[11px] text-[#a3ff12]';
+            renderHealthPanel();
+          };
+
+          es.onmessage = (event) => {
+            let evt;
+            try { evt = JSON.parse(event.data); } catch { return; }
+            if (evt.type === 'turn_start') {
+              state.activeToolCalls = 0;
+              document.getElementById('kpi-tools-sub').textContent = 'Active tool calls: 0';
+              metaEl.textContent = `[START] ${evt.engine} • ${evt.model} • Prompt: ${evt.prompt || '(empty)'}`;
+              outEl.textContent = '';
+              counterEl.textContent = 'streaming...';
+            } else if (evt.type === 'turn_delta') {
+              outEl.textContent += evt.text || '';
+              outEl.scrollTop = outEl.scrollHeight;
+            } else if (evt.type === 'turn_tool_call') {
+              state.activeToolCalls = evt.count || state.activeToolCalls + 1;
+              document.getElementById('kpi-tools-sub').textContent = `Active tool calls: ${state.activeToolCalls}`;
+              outEl.textContent += `\n[TOOL CALL #${state.activeToolCalls}: ${(evt.names || []).join(', ')}]\n`;
+              outEl.scrollTop = outEl.scrollHeight;
+            } else if (evt.type === 'turn_done') {
+              counterEl.textContent = `TTFT ${evt.ttft_ms ?? '--'} ms • ${evt.decode_tps ?? '--'} tok/s`;
+              metaEl.textContent = `[DONE] ${evt.engine} • Decode ${evt.decode_tps ?? '--'} tok/s • Prefill ${evt.prefill_tps ?? '--'} tok/s • Tools ${evt.tool_calls ?? 0}`;
+              pollTelemetry();
+            } else if (evt.type === 'turn_error') {
+              counterEl.textContent = 'error';
+              outEl.textContent += `\n[ERROR] ${evt.error}\n`;
+              outEl.scrollTop = outEl.scrollHeight;
+              showToast('Proxy error: ' + evt.error, 'crimson');
+            }
+          };
+
+          es.onerror = () => {
+            badge.textContent = 'SSE: RETRYING';
+            badge.className = 'px-2 py-1 rounded border border-amber-500/60 bg-amber-500/10 font-mono-tech text-[11px] text-amber-300';
+            renderHealthPanel();
+          };
+        } catch (err) {
+          badge.textContent = 'SSE: OFFLINE';
+        }
+      }
+
+      async function setActiveEngine(engineKey) {
+        state.engine = engineKey;
+        const btnLlama = document.getElementById('btn-engine-llama');
+        const btnStrata = document.getElementById('btn-engine-strata');
+        if (engineKey === 'llama_cpp') {
+          btnLlama.classList.add('selected-lime');
+          btnStrata.classList.remove('selected', 'selected-lime');
+          btnStrata.classList.add('text-slate-300');
+        } else {
+          btnStrata.classList.add('selected');
+          btnStrata.classList.remove('text-slate-300');
+          btnLlama.classList.remove('selected-lime', 'selected');
+          btnLlama.classList.add('text-slate-300');
+        }
+        try {
+          await fetch('/api/active_engine', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ engine: engineKey })
+          });
+          showToast(`Active proxy engine: ${engineKey === 'strata' ? 'Strata PLE (:8095)' : 'llama.cpp (:8080)'}`, engineKey === 'strata' ? 'cyan' : 'lime');
+        } catch {
+          showToast('Switched local view (bridge unreachable)', 'amber');
+        }
+        updateCLICommands();
+        pollTelemetry();
+      }
+
+      function parseImportedTelemetry(raw) {
+        const text = raw.trim();
+        if (!text) { showToast('Paste JSON, CSV, or /metrics text first', 'amber'); return; }
+        try {
+          if (text.startsWith('{') || text.startsWith('[')) {
+            const parsed = JSON.parse(text);
+            const items = Array.isArray(parsed) ? parsed : [parsed];
+            items.forEach((item) => {
+              const t = item.timings || item;
+              state.importedRuns.unshift({
+                engine: item.engine || state.engine,
+                quant: item.quant || state.quant,
+                kv: item.kv || state.kvType,
+                ctx: item.ctx || state.ctxSize,
+                decode_tps: t.predicted_per_second ?? t.decode_tps ?? null,
+                prefill_tps: t.prompt_per_second ?? t.prefill_tps ?? null,
+                ttft_ms: t.ttft_ms ?? t.prompt_ms ?? null,
+                tool_calls: item.tool_calls ?? 0,
+                vram_used_mb: t.vram_mb ?? t.vram_used_mb ?? null,
+                source: 'Imported JSON'
+              });
+            });
+            renderRunLog();
+            showToast(`Imported ${items.length} telemetry record(s)`, 'lime');
+            return;
+          }
+          const decMatch = text.match(/llamacpp:predicted_tokens_seconds\s+([0-9.eE+-]+)/);
+          const preMatch = text.match(/llamacpp:prompt_tokens_seconds\s+([0-9.eE+-]+)/);
+          if (decMatch || preMatch) {
+            state.importedRuns.unshift({
+              engine: 'llama.cpp',
+              quant: state.quant,
+              kv: state.kvType,
+              ctx: state.ctxSize,
+              decode_tps: decMatch ? +parseFloat(decMatch[1]).toFixed(1) : null,
+              prefill_tps: preMatch ? +parseFloat(preMatch[1]).toFixed(1) : null,
+              ttft_ms: null,
+              tool_calls: 0,
+              vram_used_mb: state.lastHardware ? state.lastHardware.vram_used_mb : null,
+              source: 'Imported /metrics'
+            });
+            renderRunLog();
+            showToast('Parsed llama-server /metrics', 'lime');
+            return;
+          }
+          const lines = text.split(/\r?\n/).filter(Boolean);
+          if (lines.length >= 2 && lines[0].includes(',')) {
+            const headers = lines[0].split(',').map((h) => h.trim());
+            let added = 0;
+            for (let i = 1; i < lines.length; i++) {
+              const cols = lines[i].split(',').map((c) => c.trim());
+              if (cols.length < 4) continue;
+              const obj = {};
+              headers.forEach((h, idx) => { obj[h] = cols[idx]; });
+              state.importedRuns.unshift({
+                engine: obj.engine || cols[0],
+                quant: obj.quant || cols[1],
+                kv: obj.kv || cols[2],
+                ctx: parseInt(obj.ctx || cols[3], 10) || state.ctxSize,
+                decode_tps: parseFloat(obj.decode_tps ?? cols[4]) || null,
+                prefill_tps: parseFloat(obj.prefill_tps ?? cols[5]) || null,
+                ttft_ms: parseFloat(obj.ttft_ms ?? cols[6]) || null,
+                tool_calls: parseInt(obj.tool_calls || '0', 10) || 0,
+                vram_used_mb: parseFloat(obj.vram_used_mb ?? obj.vram_mb ?? cols[7]) || null,
+                source: 'Imported CSV'
+              });
+              added++;
+            }
+            if (added > 0) { renderRunLog(); showToast(`Imported ${added} CSV row(s)`, 'lime'); return; }
+          }
+          showToast('Unrecognized telemetry format', 'crimson');
+        } catch (err) {
+          showToast('Parse error: ' + err.message, 'crimson');
+        }
+      }
+
+      function bindEvents() {
+        document.querySelectorAll('.tab-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = btn.getAttribute('data-tab');
+            document.querySelectorAll('.tab-btn').forEach((b) => { b.classList.remove('active'); b.classList.add('text-slate-300'); });
+            btn.classList.add('active');
+            btn.classList.remove('text-slate-300');
+            document.querySelectorAll('.tab-panel').forEach((p) => p.classList.add('hidden'));
+            document.getElementById('tab-' + target).classList.remove('hidden');
+          });
+        });
+
+        document.getElementById('btn-engine-llama').addEventListener('click', () => setActiveEngine('llama_cpp'));
+        document.getElementById('btn-engine-strata').addEventListener('click', () => setActiveEngine('strata'));
+
+        document.querySelectorAll('.kv-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.kvType = btn.getAttribute('data-kv');
+            document.querySelectorAll('.kv-btn').forEach((b) => { b.classList.remove('selected'); b.classList.add('text-slate-300'); });
+            btn.classList.add('selected');
+            btn.classList.remove('text-slate-300');
+            updateCLICommands();
+            updateBudgetReadouts();
+          });
+        });
+
+        document.querySelectorAll('.quant-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.quant = btn.getAttribute('data-quant');
+            document.querySelectorAll('.quant-btn').forEach((b) => { b.classList.remove('selected-lime'); b.classList.add('text-slate-300'); });
+            btn.classList.add('selected-lime');
+            btn.classList.remove('text-slate-300');
+            updateCLICommands();
+            updateBudgetReadouts();
+          });
+        });
+
+        document.querySelectorAll('.ctx-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.ctxSize = parseInt(btn.getAttribute('data-ctx'), 10);
+            document.getElementById('lbl-ctx').textContent = state.ctxSize.toLocaleString() + ' tokens';
+            document.querySelectorAll('.ctx-btn').forEach((b) => { b.classList.remove('selected'); b.classList.add('text-slate-300'); });
+            btn.classList.add('selected');
+            btn.classList.remove('text-slate-300');
+            updateCLICommands();
+            updateBudgetReadouts();
+          });
+        });
+
+        document.getElementById('chk-repair-lora').addEventListener('change', (e) => {
+          state.repairLora = e.target.checked;
+          updateCLICommands();
+          updateBudgetReadouts();
+        });
+
+        document.getElementById('chk-thinking').addEventListener('change', (e) => {
+          state.thinking = e.target.checked;
+          if (state.thinking) { state.temp = 1.0; state.topP = 0.95; state.topK = 20; state.presencePenalty = 0.0; }
+          else { state.temp = 0.7; state.topP = 0.80; state.topK = 20; state.presencePenalty = 1.5; }
+          document.getElementById('rng-temp').value = state.temp;
+          document.getElementById('val-temp').textContent = state.temp.toFixed(2);
+          document.getElementById('rng-topp').value = state.topP;
+          document.getElementById('val-topp').textContent = state.topP.toFixed(2);
+          document.getElementById('rng-topk').value = state.topK;
+          document.getElementById('val-topk').textContent = String(state.topK);
+          document.getElementById('rng-pres').value = state.presencePenalty;
+          document.getElementById('val-pres').textContent = state.presencePenalty.toFixed(1);
+          updateCLICommands();
+        });
+
+        const bindSlider = (id, valId, key, fmt) => {
+          document.getElementById(id).addEventListener('input', (e) => {
+            state[key] = parseFloat(e.target.value);
+            document.getElementById(valId).textContent = fmt(state[key]);
+            updateCLICommands();
+            if (key === 'ubatch') updateBudgetReadouts();
+          });
+        };
+        bindSlider('rng-temp', 'val-temp', 'temp', (v) => v.toFixed(2));
+        bindSlider('rng-topp', 'val-topp', 'topP', (v) => v.toFixed(2));
+        bindSlider('rng-topk', 'val-topk', 'topK', (v) => Math.round(v));
+        bindSlider('rng-ub', 'val-ub', 'ubatch', (v) => Math.round(v));
+        bindSlider('rng-pres', 'val-pres', 'presencePenalty', (v) => v.toFixed(1));
+
+        document.getElementById('btn-toggle-poll').addEventListener('click', (e) => {
+          state.pollActive = !state.pollActive;
+          e.currentTarget.innerHTML = state.pollActive
+            ? '<i data-lucide="pause" class="w-3.5 h-3.5"></i> Pause Poll'
+            : '<i data-lucide="play" class="w-3.5 h-3.5"></i> Resume Poll';
+          if (window.lucide) window.lucide.createIcons();
+          if (state.pollActive) pollTelemetry();
+        });
+
+        document.getElementById('btn-clear-console').addEventListener('click', () => {
+          document.getElementById('token-stream-output').textContent = '// Stream cleared. Waiting for next qagent turn...';
+          document.getElementById('stream-counter').textContent = 'idle';
+        });
+
+        document.getElementById('btn-refresh-runs').addEventListener('click', () => pollTelemetry());
+        document.getElementById('btn-copy-dl').addEventListener('click', () => copyText(document.getElementById('cmd-download').textContent, 'Download command'));
+        document.getElementById('btn-copy-llama').addEventListener('click', () => copyText(document.getElementById('cmd-llama').textContent, 'llama-server command'));
+        document.getElementById('btn-copy-strata').addEventListener('click', () => copyText(document.getElementById('cmd-strata').textContent, 'qagent split-screen command'));
+
+        document.getElementById('btn-parse-import').addEventListener('click', () => parseImportedTelemetry(document.getElementById('import-textarea').value));
+        document.getElementById('btn-load-sample-json').addEventListener('click', () => {
+          document.getElementById('import-textarea').value = JSON.stringify({
+            engine: 'llama.cpp', quant: state.quant, kv: state.kvType, ctx: state.ctxSize,
+            predicted_per_second: 45.6, prompt_per_second: 326.4, ttft_ms: 392, vram_mb: 4680, tool_calls: 1
+          }, null, 2);
+        });
+        document.getElementById('file-import-input').addEventListener('change', (e) => {
+          const file = e.target.files && e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => { document.getElementById('import-textarea').value = reader.result; parseImportedTelemetry(reader.result); };
+          reader.readAsText(file);
+        });
+
+        document.getElementById('btn-export-csv').addEventListener('click', () => {
+          const rows = allRuns();
+          const header = 'engine,quant,kv,ctx,decode_tps,prefill_tps,ttft_ms,tool_calls,vram_used_mb,source\n';
+          const body = rows.map((r) => [r.engine, r.quant, r.kv, r.ctx, r.decode_tps ?? '', r.prefill_tps ?? '', r.ttft_ms ?? '', r.tool_calls ?? 0, r.vram_used_mb ?? '', r.source || 'proxy'].join(',')).join('\n');
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([header + body], { type: 'text/csv' }));
+          a.download = 'leanllm_benchmarks.csv';
+          a.click();
+          showToast('Exported leanllm_benchmarks.csv', 'cyan');
+        });
+        document.getElementById('btn-export-json').addEventListener('click', () => {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([JSON.stringify(allRuns(), null, 2)], { type: 'application/json' }));
+          a.download = 'leanllm_benchmarks.json';
+          a.click();
+          showToast('Exported leanllm_benchmarks.json', 'violet');
+        });
+      }
+
+      window.addEventListener('DOMContentLoaded', () => {
+        initCharts();
+        bindEvents();
+        updateCLICommands();
+        updateBudgetReadouts();
+        renderRunLog();
+        renderHealthPanel();
+        if (window.lucide) window.lucide.createIcons();
+        pollTelemetry();
+        connectSSE();
+        state.pollTimer = setInterval(pollTelemetry, 1000);
+      });
+    })();
+  </script>
+</body>
+</html>

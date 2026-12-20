@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from server import telemetry_bridge as tb
+
+
+# ---------------------------------------------------------------------------
+# Hardware telemetry & fallback tests
+# ---------------------------------------------------------------------------
+
+def test_hardware_pynvml_to_nvidia_smi_fallback() -> None:
+    tb._nvml_state.update({"initialized": False, "failed": True, "module": None, "handle": None})
+    fake_proc = MagicMock(
+        returncode=0,
+        stdout="NVIDIA GeForce RTX 3050 6GB Laptop GPU, 1450, 6144, 12, 48.0\n",
+    )
+    fake_vm = MagicMock(used=10 * 1024 ** 3, total=24 * 1024 ** 3)
+    with patch("server.telemetry_bridge.subprocess.run", return_value=fake_proc), patch(
+        "server.telemetry_bridge.psutil.virtual_memory", return_value=fake_vm
+    ):
+        hw = tb.get_hardware_metrics()
+    assert hw["gpu_source"] == "nvidia-smi"
+    assert hw["vram_used_mb"] == 1450
+    assert hw["vram_total_mb"] == 6144
+    assert hw["vram_free_mb"] == 4694
+    assert hw["gpu_util_pct"] == 12
+    assert hw["gpu_temp_c"] == 48.0
+    assert hw["ram_used_gb"] == 10.0
+    assert hw["ram_total_gb"] == 24.0
+
+
+def test_hardware_total_unavailable_fallback_no_crash() -> None:
+    tb._nvml_state.update({"initialized": False, "failed": True, "module": None, "handle": None})
+    with patch("server.telemetry_bridge.subprocess.run", side_effect=FileNotFoundError("no nvidia-smi")), patch(
+        "server.telemetry_bridge.psutil.virtual_memory", side_effect=RuntimeError("psutil error")
+    ):
+        hw = tb.get_hardware_metrics()
+    assert hw["gpu_source"] == "unavailable"
+    assert hw["vram_used_mb"] is None
+    assert hw["ram_used_gb"] is None
+
+
+# ---------------------------------------------------------------------------
+# Engine metric parser tests
+# ---------------------------------------------------------------------------
+
+def test_parse_prometheus_metrics_standard_and_scientific() -> None:
+    sample = """
+# HELP llamacpp:predicted_tokens_seconds Average token generation speed
+# TYPE llamacpp:predicted_tokens_seconds gauge
+llamacpp:predicted_tokens_seconds{slot="0"} 4.25e+01
+llamacpp:prompt_tokens_seconds 3.125e+02
+llamacpp:kv_cache_usage_ratio 0.25
+llamacpp:kv_cache_tokens 8192
+llamacpp:requests_processing 1
+llamacpp:requests_deferred 0
+llamacpp:prompt_tokens_total 1024
+llamacpp:tokens_predicted_total 256
+"""
+    parsed = tb.parse_prometheus_metrics(sample)
+    assert parsed["status"] == "online"
+    assert parsed["engine"] == "llama_cpp"
+    assert parsed["decode_tps"] == 42.5
+    assert parsed["prefill_tps"] == 312.5
+    assert parsed["tpot_ms"] == pytest.approx(23.53, abs=0.02)
+    assert parsed["kv_cache_usage_ratio"] == 0.25
+    assert parsed["kv_cache_tokens"] == 8192
+    assert parsed["requests_processing"] == 1
+    assert parsed["prompt_tokens_total"] == 1024
+    assert parsed["tokens_predicted_total"] == 256
+
+
+def test_parse_strata_telemetry_nested_and_flat() -> None:
+    nested = {
+        "engine": "strata",
+        "telemetry": {
+            "decode_tps": 53.4,
+            "prefill_tps": 278.0,
+            "ttft_ms": 420.5,
+            "vram_mb": 4480,
+            "ple_latency_ms": 0.24,
+        },
+    }
+    p1 = tb.parse_strata_telemetry(nested)
+    assert p1["status"] == "online"
+    assert p1["engine"] == "strata"
+    assert p1["decode_tps"] == 53.4
+    assert p1["prefill_tps"] == 278.0
+    assert p1["ttft_ms"] == 420.5
+    assert p1["vram_mb"] == 4480
+    assert p1["ple_latency_ms"] == 0.24
+    assert p1["tpot_ms"] == pytest.approx(18.73, abs=0.02)
+
+    flat = {"predicted_per_second": 48.0, "prompt_per_second": 260.0}
+    p2 = tb.parse_strata_telemetry(flat)
+    assert p2["decode_tps"] == 48.0
+    assert p2["prefill_tps"] == 260.0
+    assert p2["vram_mb"] is None
+
+
+# ---------------------------------------------------------------------------
+# CSV logging & recent runs tests
+# ---------------------------------------------------------------------------
+
+def test_csv_append_and_recent_runs(tmp_path: Path) -> None:
+    csv_file = tmp_path / "results.csv"
+    assert tb.read_recent_runs(csv_path=csv_file) == []
+
+    tb.append_benchmark_row(
+        {
+            "timestamp": "2026-12-20T15:00:00Z",
+            "engine": "llama.cpp",
+            "model": "qwen4",
+            "quant": "AD-IQ4_XS",
+            "kv": "q8_0",
+            "ctx": 32768,
+            "stream": "true",
+            "ttft_ms": 410.2,
+            "tpot_ms": 23.5,
+            "prefill_tps": 312.0,
+            "decode_tps": 42.5,
+            "prompt_tokens": 128,
+            "completion_tokens": 64,
+            "tool_calls": 1,
+            "vram_used_mb": 4650,
+            "vram_total_mb": 6144,
+            "gpu_util_pct": 88,
+            "gpu_temp_c": 65.0,
+            "ram_used_gb": 18.2,
+            "source": "proxy",
+        },
+        csv_path=csv_file,
+    )
+    runs = tb.read_recent_runs(csv_path=csv_file)
+    assert len(runs) == 1
+    assert runs[0]["engine"] == "llama.cpp"
+    assert runs[0]["ttft_ms"] == 410.2
+    assert runs[0]["decode_tps"] == 42.5
+    assert runs[0]["tool_calls"] == 1
+    assert runs[0]["vram_used_mb"] == 4650.0
+
+
+# ---------------------------------------------------------------------------
+# Mock upstream server for full proxy E2E tests (streaming + non-streaming)
+# ---------------------------------------------------------------------------
+
+class _MockEngineHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/health":
+            self._send_json(200, {"status": "ok"})
+        elif self.path == "/metrics":
+            body = b"llamacpp:predicted_tokens_seconds 44.0\nllamacpp:prompt_tokens_seconds 305.0\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/v1/telemetry":
+            self._send_json(200, {"decode_tps": 52.0, "prefill_tps": 270.0, "ttft_ms": 380})
+        else:
+            self._send_json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/v1/chat/completions":
+            self._send_json(404, {"error": "not found"})
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(length))
+        if req.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            events = [
+                {"choices": [{"index": 0, "delta": {"content": "def add(a, b): "}}]},
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "write_file", "arguments": "{\"path\":\"a.py\"}"}}]}}]},
+                {
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 42, "completion_tokens": 18},
+                    "timings": {"prompt_per_second": 280.0, "predicted_per_second": 46.2},
+                },
+            ]
+            for evt in events:
+                self.wfile.write(f"data: {json.dumps(evt)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        else:
+            self._send_json(
+                200,
+                {
+                    "id": "chatcmpl-test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "OK",
+                                "tool_calls": [{"id": "c1", "function": {"name": "shell", "arguments": "{}"}}],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                    "timings": {"prompt_per_second": 250.0, "predicted_per_second": 40.0},
+                },
+            )
+
+    def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+@pytest.fixture()
+def mock_upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockEngineHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_offline_engine_returns_clean_status(tmp_path: Path) -> None:
+    tb.STATE.csv_path = tmp_path / "results.csv"
+    tb.STATE.engine_urls = {"llama_cpp": "http://127.0.0.1:19991", "strata": "http://127.0.0.1:19992"}
+    client = TestClient(tb.app)
+    r = client.get("/api/engine/metrics?engine=llama_cpp")
+    assert r.status_code == 200
+    assert r.json()["status"] == "offline"
+    h = client.get("/health")
+    assert h.status_code == 503
+
+
+def test_proxy_streaming_and_non_streaming_record_csv_and_events(tmp_path: Path, mock_upstream: str) -> None:
+    csv_file = tmp_path / "results.csv"
+    tb.STATE.csv_path = csv_file
+    tb.STATE.active_engine = "llama_cpp"
+    tb.STATE.engine_urls = {"llama_cpp": mock_upstream, "strata": mock_upstream}
+
+    client = TestClient(tb.app)
+    sub = tb.STATE.add_subscriber()
+    try:
+        # 1. Streaming SSE request with tool call
+        with client.stream(
+            "POST",
+            "/v1/chat/completions",
+            json={"model": "qwen4", "stream": True, "messages": [{"role": "user", "content": "Write add()"}]},
+            headers={"X-LeanLLM-Quant": "AD-IQ4_XS", "X-LeanLLM-KV": "q8_0", "X-LeanLLM-Ctx": "32768"},
+        ) as resp:
+            assert resp.status_code == 200
+            body_text = "".join(resp.iter_text())
+        assert "def add(a, b): " in body_text
+        assert "[DONE]" in body_text
+
+        # 2. Non-streaming request
+        r2 = client.post(
+            "/v1/chat/completions",
+            json={"model": "qwen4", "stream": False, "messages": [{"role": "user", "content": "Ping"}]},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["choices"][0]["message"]["content"] == "OK"
+
+        # Verify CSV captured both real proxy turns
+        runs = client.get("/api/recent_runs").json()["runs"]
+        assert len(runs) == 2
+        assert runs[0]["decode_tps"] == 40.0
+        assert runs[0]["tool_calls"] == 1
+        assert runs[1]["decode_tps"] == 46.2
+        assert runs[1]["prefill_tps"] == 280.0
+        assert runs[1]["tool_calls"] == 1
+        assert runs[1]["quant"] == "AD-IQ4_XS"
+
+        # Verify SSE subscriber received live turn events
+        ev_types = []
+        while not sub.empty():
+            ev_types.append(sub.get_nowait()["type"])
+        assert "turn_start" in ev_types
+        assert "turn_delta" in ev_types
+        assert "turn_tool_call" in ev_types
+        assert "turn_done" in ev_types
+    finally:
+        tb.STATE.remove_subscriber(sub)
