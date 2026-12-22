@@ -1791,15 +1791,175 @@ hf download ${model.repo}${cont}
     setTextFast('live-turn-preview', liveTurnText || (liveTurnStreaming ? 'Waiting for first token…' : 'Completed'));
   }
 
+  function applyKpis(payload) {
+    if (!payload || !payload.kpis) return;
+    const map = payload.kpis;
+    const fmtMap = {
+      goodput: (v) => v.toFixed(1),
+      slo_attainment: (v) => v.toFixed(1),
+      p99_ttft_ms: (v) => fmtInt(v),
+      p99_itl_ms: (v) => v.toFixed(1),
+      queueing_delay_ms: (v) => v.toFixed(1),
+      effective_batch_size: (v) => String(Math.round(v)),
+      prefill_tps: (v) => v >= 100 ? fmtInt(v) : v.toFixed(1),
+      decode_tps: (v) => v.toFixed(1),
+      kv_cache_util_pct: (v) => v.toFixed(1),
+      prefix_cache_hit_pct: (v) => v.toFixed(1),
+      preemption_rate: (v) => v.toFixed(2),
+      spec_accept_pct: (v) => v.toFixed(1),
+      mem_bw_util_pct: (v) => v.toFixed(1),
+      arithmetic_intensity: (v) => v.toFixed(2),
+      interconnect_overhead: (v) => v.toFixed(2),
+      quant_accuracy_loss: (v) => (v > 0 ? `+${v.toFixed(0)}` : v.toFixed(0)),
+      cost_per_1m_tokens: (v) => v.toFixed(3),
+      tokens_per_joule: (v) => v.toFixed(3)
+    };
+    const tagLabels = { live: 'Live', measured: 'Measured', est: 'Est.', na: 'N/A' };
+
+    for (const [key, item] of Object.entries(map)) {
+      if (!item) continue;
+      const valEl = document.querySelector(`[data-kpi-val="${key}"]`);
+      const subEl = document.querySelector(`[data-kpi-sub="${key}"]`);
+      const tagEl = document.querySelector(`[data-kpi-tag="${key}"]`);
+      if (valEl) {
+        const hasNum = item.value !== null && item.value !== undefined && Number.isFinite(Number(item.value));
+        const nextText = hasNum ? (fmtMap[key] ? fmtMap[key](Number(item.value)) : String(item.value)) : '\u2014';
+        if (valEl.textContent !== nextText) valEl.textContent = nextText;
+        valEl.classList.remove('is-warn', 'is-danger');
+        if (hasNum) {
+          const n = Number(item.value);
+          if (key === 'slo_attainment') {
+            if (n < 50) valEl.classList.add('is-danger');
+            else if (n < 80) valEl.classList.add('is-warn');
+          } else if (key === 'quant_accuracy_loss') {
+            if (n <= -20) valEl.classList.add('is-danger');
+            else if (n < 0) valEl.classList.add('is-warn');
+          } else if (key === 'kv_cache_util_pct') {
+            if (n >= 96) valEl.classList.add('is-danger');
+            else if (n >= 88) valEl.classList.add('is-warn');
+          } else if (key === 'preemption_rate' && n > 0) {
+            valEl.classList.add('is-warn');
+          }
+        }
+      }
+      if (subEl && item.sub != null) {
+        const sText = String(item.sub);
+        if (subEl.textContent !== sText) {
+          subEl.textContent = sText;
+          subEl.title = sText;
+        }
+      }
+      if (tagEl) {
+        const t = item.tag || 'na';
+        const label = tagLabels[t] || 'N/A';
+        if (tagEl.textContent !== label) tagEl.textContent = label;
+        tagEl.classList.remove('source-measured', 'source-partial');
+        if (t === 'live' || t === 'measured') tagEl.classList.add('source-measured');
+        else if (t === 'est') tagEl.classList.add('source-partial');
+      }
+    }
+
+    if (payload.slo_profile) {
+      const r = document.querySelector(`input[name="slo-profile"][value="${payload.slo_profile}"]`);
+      if (r && !r.checked) r.checked = true;
+    }
+    if (Number.isFinite(payload.cost_per_kwh)) {
+      const inp = $('inp-kwh-rate');
+      if (inp && document.activeElement !== inp) inp.value = Number(payload.cost_per_kwh).toFixed(2);
+    }
+    const metaEl = $('kpi-matrix-meta');
+    if (metaEl) {
+      const n = payload.sample_runs || 0;
+      const engState = payload.engine_online ? 'engine online' : 'engine offline (showing last measured + live host)';
+      const txt = `18 live, measured & roofline metrics \u00b7 ${n} recorded turn${n === 1 ? '' : 's'} \u00b7 ${engState}`;
+      if (metaEl.textContent !== txt) metaEl.textContent = txt;
+    }
+  }
+
+  function wireKpiTooltipsAndControls() {
+    // Upfront ARIA wiring for native popover="hint" toggletips (modern-web-guidance tooltip rules)
+    const owned = new Set();
+    document.querySelectorAll('[interestfor]').forEach((trigger) => {
+      const id = trigger.getAttribute('interestfor');
+      const tip = id ? document.getElementById(id) : null;
+      if (!tip || tip.getAttribute('popover') !== 'hint') return;
+      if (!tip.hasAttribute('role')) tip.setAttribute('role', 'tooltip');
+      const opensOnClick = trigger.getAttribute('popovertarget') === id || trigger.getAttribute('commandfor') === id;
+      if (opensOnClick) {
+        if (!trigger.hasAttribute('aria-expanded')) {
+          trigger.setAttribute('aria-expanded', tip.matches(':popover-open') ? 'true' : 'false');
+          owned.add(trigger);
+        }
+      } else if (!trigger.hasAttribute('aria-describedby')) {
+        trigger.setAttribute('aria-describedby', id);
+      }
+    });
+
+    // Keep aria-expanded synced via capturing toggle listener (toggle does not bubble)
+    document.addEventListener('toggle', (event) => {
+      const tip = event.target;
+      if (!(tip instanceof HTMLElement) || !tip.id) return;
+      const isOpen = event.newState === 'open';
+      document.querySelectorAll(`[interestfor="${CSS.escape(tip.id)}"]`).forEach((t) => {
+        if (owned.has(t)) t.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      });
+    }, true);
+
+    // Fallback where popover="hint" is unsupported: switch toggletips to "auto" in beforetoggle
+    const probe = document.createElement('div');
+    probe.setAttribute('popover', 'hint');
+    if (probe.popover !== 'hint') {
+      document.addEventListener('beforetoggle', (event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLElement) || !target.id) return;
+        const isToggletip = target.getAttribute('popover') === 'hint'
+          && Boolean(document.querySelector(`[popovertarget="${CSS.escape(target.id)}"]`));
+        if (event.newState === 'open' && isToggletip) {
+          target.popover = 'auto';
+        }
+      }, true);
+    }
+
+    document.querySelectorAll('input[name="slo-profile"]').forEach((el) => {
+      el.addEventListener('change', () => {
+        sendWs({ cmd: 'set_slo', slo: el.value });
+        fetch(`/api/kpis?slo=${encodeURIComponent(el.value)}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((p) => p && applyKpis(p))
+          .catch(() => {});
+      });
+    });
+
+    const rateInp = $('inp-kwh-rate');
+    if (rateInp) {
+      let rateTimer = null;
+      rateInp.addEventListener('input', () => {
+        const v = Number(rateInp.value);
+        if (!Number.isFinite(v) || v < 0 || v > 5) return;
+        clearTimeout(rateTimer);
+        rateTimer = setTimeout(() => {
+          sendWs({ cmd: 'set_rate', rate: v });
+          fetch(`/api/kpis?rate=${encodeURIComponent(v)}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((p) => p && applyKpis(p))
+            .catch(() => {});
+        }, 180);
+      });
+    }
+  }
+
   function handleWsMessage(evt) {
     let msg;
     try { msg = JSON.parse(evt.data); } catch { return; }
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'hw' && msg.data) {
       queueHwFrame(msg.data);
+    } else if (msg.type === 'kpis' && msg.data) {
+      applyKpis(msg.data);
     } else if (msg.type === 'init') {
       if (msg.hw) queueHwFrame(msg.hw);
       if (msg.engine) applyLiveEngine(msg.engine);
+      if (msg.kpis) applyKpis(msg.kpis);
       if (msg.sync && msg.sync.mode) {
         wsSyncMode = String(msg.sync.mode);
         const rad = document.querySelector(`input[name="sync-hz"][value="${wsSyncMode}"]`);
@@ -1934,6 +2094,7 @@ hf download ${model.repo}${cont}
     applyHydratedControls();
     bindEvents();
     refreshAll();
+    wireKpiTooltipsAndControls();
     wireLiveTelemetryControls();
     connectTelemetryWs();
   });

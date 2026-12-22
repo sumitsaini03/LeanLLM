@@ -578,10 +578,199 @@ button[hidden] { display: none; }
   max-inline-size: 1380px;
   margin-inline: auto;
   padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
 }
 
 @media (min-width: 768px) {
   .bento-shell { padding: 1.25rem 1.5rem 2rem; }
+}
+
+/* 18-tile compact flat bento KPI matrix (sibling tiles directly on canvas; zero nested cards) */
+.kpi-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 340px;
+}
+@supports not (content-visibility: auto) {
+  .kpi-section { contain: layout style paint; }
+}
+
+.kpi-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+}
+.kpi-section-title {
+  margin: 0;
+  font-size: clamp(1.25rem, 1.05rem + 0.6vw, 1.5rem);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+.kpi-section-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+.slo-control { padding: 3px; gap: 2px; }
+.slo-control .seg-option { min-block-size: 1.9rem; padding: 0.2rem 0.6rem; font-size: 0.75rem; }
+
+.rate-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.rate-input {
+  inline-size: 4.5rem;
+  min-block-size: 2.05rem;
+  padding: 0.25rem 0.45rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  color: var(--text);
+  font-size: 1rem;
+}
+@media (min-width: 768px) and (pointer: fine) {
+  .rate-input { font-size: 0.8125rem; }
+}
+
+.kpi-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.625rem;
+  align-items: stretch;
+}
+@media (min-width: 640px) {
+  .kpi-bento-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 1120px) {
+  .kpi-bento-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0.7rem; }
+}
+
+.kpi-tile {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: 0.75rem 0.85rem;
+  min-inline-size: 0;
+  grid-row: span 3;
+  display: grid;
+  /* Same-cascade fallback before subgrid so label, value, and foot stay aligned across siblings */
+  grid-template-rows: auto 1fr auto;
+  grid-template-rows: subgrid;
+  row-gap: 0.35rem;
+}
+
+.kpi-tile-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.35rem;
+  min-inline-size: 0;
+}
+.kpi-tile-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  line-height: 1.25;
+}
+
+.kpi-info-btn {
+  flex: none;
+  inline-size: 1.25rem;
+  block-size: 1.25rem;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-subtle);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-grid;
+  place-content: center;
+}
+.kpi-info-btn:hover { color: var(--accent); border-color: var(--accent); background-color: var(--accent-soft); }
+@media (pointer: coarse) {
+  .kpi-info-btn { inline-size: 1.75rem; block-size: 1.75rem; }
+}
+
+/* Native popover="hint" toggletip (anchor positioning gated by @supports per modern-web-guidance) */
+.kpi-tip {
+  max-inline-size: min(19rem, calc(100dvw - 2rem));
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background-color: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 1.4;
+  box-shadow: var(--shadow-md);
+}
+@supports (position-area: block-start) {
+  .kpi-tip[popover] {
+    inset: auto;
+    margin: 0;
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+.kpi-tile-value {
+  display: flex;
+  align-items: baseline;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+}
+.kpi-num {
+  font-size: clamp(1.125rem, 1rem + 0.35vw, 1.25rem);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--text);
+}
+.kpi-num.is-danger { color: var(--danger); }
+.kpi-num.is-warn { color: var(--warn); }
+.kpi-unit {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.kpi-tile-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  min-inline-size: 0;
+  padding-block-start: 0.3rem;
+  border-block-start: 1px solid var(--border);
+}
+.kpi-sub {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+.kpi-tile-foot .source-badge {
+  flex: none;
+  padding: 0.1rem 0.42rem;
+  font-size: 0.75rem;
 }
 
 .bento-grid {

@@ -96,13 +96,217 @@
   </header>
 
   <main id="main-content" class="bento-shell">
+
+    <!-- 18-TILE LIVE EFFICIENCY & SERVING KPI BENTO MATRIX (flat sibling tiles, zero nested cards) -->
+    <section class="kpi-section" aria-labelledby="kpi-matrix-heading">
+      <div class="kpi-section-head">
+        <div>
+          <h1 id="kpi-matrix-heading" class="kpi-section-title">Live Serving &amp; Hardware KPIs</h1>
+          <p class="card-meta" id="kpi-matrix-meta">18 real telemetry, roofline, quality &amp; cost metrics synced via WebSocket</p>
+        </div>
+        <div class="kpi-section-controls">
+          <fieldset class="segmented-control slo-control" aria-label="SLO target profile">
+            <legend class="visually-hidden">SLO target profile</legend>
+            <label class="seg-option"><input type="radio" name="slo-profile" value="35b_moe" checked><span>35B MoE</span></label>
+            <label class="seg-option"><input type="radio" name="slo-profile" value="interactive"><span>Interactive</span></label>
+          </fieldset>
+          <label class="rate-field">
+            <span class="control-label">$/kWh</span>
+            <input id="inp-kwh-rate" type="number" min="0" max="5" step="0.01" value="0.10" class="mono tabular rate-input" aria-label="Electricity rate in USD per kWh">
+          </label>
+        </div>
+      </div>
+
+      <div id="kpi-bento-grid" class="kpi-bento-grid">
+        <article class="kpi-tile" data-kpi="goodput">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Goodput</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-goodput" popovertarget="tip-goodput" popovertargetaction="show" aria-label="About Goodput">i</button>
+            <div id="tip-goodput" popover="hint" class="kpi-tip">Average decode tok/s across turns meeting both TTFT and ITL SLO targets (failed turns contribute 0).</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="goodput">--</span> <span class="kpi-unit">tok/s</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="goodput">Awaiting runs</span><span class="source-badge" data-kpi-tag="goodput">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="slo_attainment">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">SLO attainment</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-slo" popovertarget="tip-slo" popovertargetaction="show" aria-label="About SLO attainment">i</button>
+            <div id="tip-slo" popover="hint" class="kpi-tip">Share of recorded proxy turns meeting both the selected TTFT and ITL latency targets.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="slo_attainment">--</span> <span class="kpi-unit">%</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="slo_attainment">TTFT/ITL target</span><span class="source-badge" data-kpi-tag="slo_attainment">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="p99_ttft_ms">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">P99 TTFT</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-p99-ttft" popovertarget="tip-p99-ttft" popovertargetaction="show" aria-label="About P99 TTFT">i</button>
+            <div id="tip-p99-ttft" popover="hint" class="kpi-tip">99th-percentile time to first token across recorded runs in benchmarks/results.csv and live turns.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="p99_ttft_ms">--</span> <span class="kpi-unit">ms</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="p99_ttft_ms">n=0 turns</span><span class="source-badge" data-kpi-tag="p99_ttft_ms">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="p99_itl_ms">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">P99 ITL</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-p99-itl" popovertarget="tip-p99-itl" popovertargetaction="show" aria-label="About P99 ITL">i</button>
+            <div id="tip-p99-itl" popover="hint" class="kpi-tip">99th-percentile inter-token latency (TPOT, ms/tok) across recorded proxy turns.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="p99_itl_ms">--</span> <span class="kpi-unit">ms/tok</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="p99_itl_ms">n=0 turns</span><span class="source-badge" data-kpi-tag="p99_itl_ms">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="queueing_delay_ms">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Queueing delay</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-queue" popovertarget="tip-queue" popovertargetaction="show" aria-label="About Queueing delay">i</button>
+            <div id="tip-queue" popover="hint" class="kpi-tip">Proxy wait time before forwarding to the active engine plus live deferred request count from /metrics.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="queueing_delay_ms">--</span> <span class="kpi-unit">ms</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="queueing_delay_ms">deferred: 0</span><span class="source-badge" data-kpi-tag="queueing_delay_ms">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="effective_batch_size">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Effective batch size</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-batch" popovertarget="tip-batch" popovertargetaction="show" aria-label="About Effective batch size">i</button>
+            <div id="tip-batch" popover="hint" class="kpi-tip">Concurrent active inference slots from Prometheus requests_processing or active proxy turns (-np 1 max).</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="effective_batch_size">0</span> <span class="kpi-unit">slots</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="effective_batch_size">Single-slot (-np 1)</span><span class="source-badge" data-kpi-tag="effective_batch_size">Live</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="prefill_tps">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Prefill throughput</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-prefill" popovertarget="tip-prefill" popovertargetaction="show" aria-label="About Prefill throughput">i</button>
+            <div id="tip-prefill" popover="hint" class="kpi-tip">Prompt processing speed (tok/s) from live engine /metrics, falling back to latest measured CSV turn.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="prefill_tps">--</span> <span class="kpi-unit">tok/s</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="prefill_tps">Awaiting engine</span><span class="source-badge" data-kpi-tag="prefill_tps">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="decode_tps">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Decode throughput</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-decode" popovertarget="tip-decode" popovertargetaction="show" aria-label="About Decode throughput">i</button>
+            <div id="tip-decode" popover="hint" class="kpi-tip">Token generation speed (tok/s) from live engine /metrics, falling back to latest measured CSV turn.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="decode_tps">--</span> <span class="kpi-unit">tok/s</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="decode_tps">Awaiting engine</span><span class="source-badge" data-kpi-tag="decode_tps">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="kv_cache_util_pct">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">KV cache utilization</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-kvutil" popovertarget="tip-kvutil" popovertargetaction="show" aria-label="About KV cache utilization">i</button>
+            <div id="tip-kvutil" popover="hint" class="kpi-tip">Live fraction of allocated KV slots in use from llamacpp:kv_cache_usage_ratio when engine is online.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="kv_cache_util_pct">--</span> <span class="kpi-unit">%</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="kv_cache_util_pct">Engine offline</span><span class="source-badge" data-kpi-tag="kv_cache_util_pct">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="prefix_cache_hit_pct">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Prefix cache hit rate</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-prefix" popovertarget="tip-prefix" popovertargetaction="show" aria-label="About Prefix cache hit rate">i</button>
+            <div id="tip-prefix" popover="hint" class="kpi-tip">Cumulative cached prompt tokens divided by total prompt tokens reported in engine timings/usage.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="prefix_cache_hit_pct">--</span> <span class="kpi-unit">%</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="prefix_cache_hit_pct">No cached prompt yet</span><span class="source-badge" data-kpi-tag="prefix_cache_hit_pct">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="preemption_rate">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Preemption rate</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-preempt" popovertarget="tip-preempt" popovertargetaction="show" aria-label="About Preemption rate">i</button>
+            <div id="tip-preempt" popover="hint" class="kpi-tip">Aborted zero-token streams plus deferred engine requests per minute of bridge uptime.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="preemption_rate">0.00</span> <span class="kpi-unit">/min</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="preemption_rate">0 aborted · 0 deferred</span><span class="source-badge" data-kpi-tag="preemption_rate">Live</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="spec_accept_pct">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Speculative accept rate</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-spec" popovertarget="tip-spec" popovertargetaction="show" aria-label="About Speculative decoding acceptance rate">i</button>
+            <div id="tip-spec" popover="hint" class="kpi-tip">Accepted draft tokens divided by total drafted tokens when an MTP or speculative drafter reports timings.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="spec_accept_pct">--</span> <span class="kpi-unit">%</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="spec_accept_pct">No drafter active</span><span class="source-badge" data-kpi-tag="spec_accept_pct">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="mem_bw_util_pct">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Memory BW utilization</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-membw" popovertarget="tip-membw" popovertargetaction="show" aria-label="About Memory bandwidth utilization">i</button>
+            <div id="tip-membw" popover="hint" class="kpi-tip">Live NVML memory-controller utilization during inference, or analytical GDDR6 share against 168 GB/s (96-bit GA107).</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="mem_bw_util_pct">--</span> <span class="kpi-unit">%</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="mem_bw_util_pct">Peak 168 GB/s</span><span class="source-badge" data-kpi-tag="mem_bw_util_pct">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="arithmetic_intensity">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Arithmetic intensity</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-ai" popovertarget="tip-ai" popovertargetaction="show" aria-label="About Arithmetic intensity roofline analysis">i</button>
+            <div id="tip-ai" popover="hint" class="kpi-tip">Decode FLOP/byte = 2 × active params ÷ active bytes/token compared against RTX 3050 6 GB ridge (~202 FLOP/B).</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="arithmetic_intensity">--</span> <span class="kpi-unit">FLOP/B</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="arithmetic_intensity">Ridge ~202 FLOP/B</span><span class="source-badge" data-kpi-tag="arithmetic_intensity">Est.</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="interconnect_overhead">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Interconnect overhead</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-pcie" popovertarget="tip-pcie" popovertargetaction="show" aria-label="About Interconnect overhead">i</button>
+            <div id="tip-pcie" popover="hint" class="kpi-tip">Live NVML PCIe TX+RX transfer rate as a percentage of the measured 13.4 GB/s Gen4 x8 host-device link.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="interconnect_overhead">--</span> <span class="kpi-unit">%</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="interconnect_overhead">PCIe idle</span><span class="source-badge" data-kpi-tag="interconnect_overhead">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="quant_accuracy_loss">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Quantization acc. loss</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-qloss" popovertarget="tip-qloss" popovertargetaction="show" aria-label="About Quantization accuracy loss">i</button>
+            <div id="tip-qloss" popover="hint" class="kpi-tip">Percentage-point accuracy delta from executable evals comparing quantized KV/weights against f16 baseline.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="quant_accuracy_loss">--</span> <span class="kpi-unit">pp</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="quant_accuracy_loss">No eval delta</span><span class="source-badge" data-kpi-tag="quant_accuracy_loss">N/A</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="cost_per_1m_tokens">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Cost / 1M tokens</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-cost" popovertarget="tip-cost" popovertargetaction="show" aria-label="About Cost per million tokens">i</button>
+            <div id="tip-cost" popover="hint" class="kpi-tip">Local electricity cost estimate: (GPU watts ÷ 1000) × (1M ÷ tok/s ÷ 3600) × $/kWh. Excludes GPU capex.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="cost_per_1m_tokens">--</span> <span class="kpi-unit">$/1M</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="cost_per_1m_tokens">$0.10/kWh</span><span class="source-badge" data-kpi-tag="cost_per_1m_tokens">Est.</span></div>
+        </article>
+
+        <article class="kpi-tile" data-kpi="tokens_per_joule">
+          <div class="kpi-tile-head">
+            <span class="kpi-tile-label">Tokens per joule</span>
+            <button type="button" class="kpi-info-btn" interestfor="tip-tpj" popovertarget="tip-tpj" popovertargetaction="show" aria-label="About Tokens per joule">i</button>
+            <div id="tip-tpj" popover="hint" class="kpi-tip">Decode tok/s divided by active GPU power (W) from NVML or latest measured active eval run.</div>
+          </div>
+          <div class="kpi-tile-value"><span class="kpi-num mono tabular" data-kpi-val="tokens_per_joule">--</span> <span class="kpi-unit">tok/J</span></div>
+          <div class="kpi-tile-foot"><span class="kpi-sub mono tabular" data-kpi-sub="tokens_per_joule">Awaiting power/tps</span><span class="source-badge" data-kpi-tag="tokens_per_joule">N/A</span></div>
+        </article>
+      </div>
+    </section>
+
     <div class="bento-grid">
 
       <!-- HERO BENTO TILE (8 cols): Live VRAM Budget & Estimates -->
       <section class="bento-card span-8 hero-card" aria-labelledby="vram-heading">
         <div class="card-head">
           <div>
-            <h1 id="vram-heading" class="hero-heading">VRAM Budget</h1>
+            <h2 id="vram-heading" class="hero-heading">VRAM Budget</h2>
             <p class="card-meta" id="hero-model-meta">AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF &middot; Sample profile &middot; RTX 3050 6 GB baseline</p>
           </div>
           <div class="hero-head-right">

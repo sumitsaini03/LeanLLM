@@ -364,3 +364,71 @@ def test_websocket_telemetry_ping_and_sync_rate() -> None:
         # Reset back to auto mode
         client.post("/api/sync_rate", json={"mode": "auto"})
         assert client.get("/api/sync_rate").json()["mode"] == "auto"
+
+
+def test_api_kpis_returns_all_18_parameters(tmp_path: Path) -> None:
+    csv_file = tmp_path / "results.csv"
+    eval_file = tmp_path / "eval_runs.jsonl"
+    tb.append_benchmark_row(
+        {
+            "timestamp": "2026-12-22T12:00:00Z",
+            "engine": "llama.cpp",
+            "model": "qwen4-35b-a3b",
+            "quant": "AD-IQ4_XS",
+            "kv": "f16",
+            "ctx": 32768,
+            "stream": "true",
+            "ttft_ms": 1517.1,
+            "tpot_ms": 59.66,
+            "prefill_tps": 194.21,
+            "decode_tps": 16.76,
+            "prompt_tokens": 120,
+            "completion_tokens": 256,
+            "tool_calls": 0,
+            "vram_used_mb": 4702,
+            "vram_total_mb": 6144,
+            "gpu_util_pct": 78,
+            "gpu_temp_c": 57.0,
+            "ram_used_gb": 23.4,
+            "source": "proxy",
+        },
+        csv_path=csv_file,
+    )
+    eval_file.write_text(
+        "\n".join([
+            json.dumps({"model": "qwen4-35b-a3b", "kv": "f16", "evals": [{"passed": True}] * 5, "kpi": [{"name": "kpi_codegen_256", "hw": {"gpu_power_peak_w": 37.0}}]}),
+            json.dumps({"model": "qwen4-35b-a3b", "kv": "q4_0", "evals": [{"passed": True}] * 5, "kpi": []}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    tb.STATE.csv_path = csv_file
+    tb.STATE.eval_jsonl_path = eval_file
+    tb.STATE.last_active_power_w = None
+
+    with TestClient(tb.app) as client:
+        data = client.get("/api/kpis?slo=interactive&rate=0.12").json()
+        expected = {
+            "goodput",
+            "slo_attainment",
+            "p99_ttft_ms",
+            "p99_itl_ms",
+            "queueing_delay_ms",
+            "prefill_tps",
+            "decode_tps",
+            "kv_cache_util_pct",
+            "prefix_cache_hit_pct",
+            "preemption_rate",
+            "effective_batch_size",
+            "spec_accept_pct",
+            "mem_bw_util_pct",
+            "arithmetic_intensity",
+            "interconnect_overhead",
+            "quant_accuracy_loss",
+            "cost_per_1m_tokens",
+            "tokens_per_joule",
+        }
+        assert set(data["kpis"].keys()) == expected
+        assert data["kpis"]["quant_accuracy_loss"]["value"] == 0.0
+        assert data["kpis"]["tokens_per_joule"]["value"] == pytest.approx(16.76 / 37.0, abs=0.005)
+        assert data["kpis"]["p99_ttft_ms"]["value"] == 1517.1
+        assert data["kpis"]["slo_attainment"]["value"] == 0.0  # ITL 59.66 > 50ms interactive SLO

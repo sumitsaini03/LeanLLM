@@ -48,6 +48,18 @@ BENTO_APP = REPO_ROOT / "app.js"
 BENTO_FONTS_DIR = (REPO_ROOT / "assets" / "fonts").resolve()
 LEGACY_COCKPIT = Path(__file__).resolve().parent / "static" / "index.html"
 DEFAULT_CSV_PATH = REPO_ROOT / "benchmarks" / "results.csv"
+DEFAULT_EVAL_JSONL = REPO_ROOT / "benchmarks" / "eval_runs.jsonl"
+
+# Verified RTX 3050 6 GB Laptop GPU (GA107, 96-bit GDDR6, 80 3rd-gen Tensor Cores)
+GPU_PEAK_MEM_BW_GBS = 168.0
+GPU_PEAK_FP16_TFLOPS = 34.0
+PCIE_MEASURED_PROBE_GBS = 13.4  # From local strata.exe PCIe probe
+DEFAULT_COST_PER_KWH_USD = 0.10
+
+SLO_PROFILES: dict[str, dict[str, float | str]] = {
+    "35b_moe": {"label": "35B MoE", "ttft_ms": 20000.0, "itl_ms": 100.0},
+    "interactive": {"label": "Interactive", "ttft_ms": 2500.0, "itl_ms": 50.0},
+}
 
 ALLOWED_SYNC_HZ = (1, 10, 50, 100)
 ENGINE_URLS: dict[str, str] = {
@@ -641,6 +653,18 @@ class BridgeState:
     last_turn: dict[str, Any] | None = None
     last_engine_metrics: dict[str, Any] | None = None
     active_turns: int = 0
+    started_at: float = field(default_factory=time.monotonic)
+    cache_hits_total: int = 0
+    prompt_eval_total: int = 0
+    draft_total: int = 0
+    draft_accepted_total: int = 0
+    preemptions_total: int = 0
+    queue_wait_ms_last: float = 0.0
+    last_active_power_w: float | None = None
+    last_active_decode_tps: float | None = None
+    slo_profile: str = "35b_moe"
+    cost_per_kwh: float = DEFAULT_COST_PER_KWH_USD
+    eval_jsonl_path: Path = field(default_factory=lambda: DEFAULT_EVAL_JSONL)
     loop: asyncio.AbstractEventLoop | None = None
     http_client: httpx.AsyncClient | None = None
     _sub_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -747,6 +771,7 @@ SAMPLER = HardwareSampler()
 
 async def _engine_poll_loop() -> None:
     """Keep cached engine metrics warm using the pooled keep-alive client."""
+    last_kpi_ts = 0.0
     while True:
         try:
             eng = STATE.normalize_engine(STATE.active_engine)
@@ -755,6 +780,11 @@ async def _engine_poll_loop() -> None:
             STATE.last_engine_metrics = data
             if changed and STATE.ws_clients:
                 await STATE._broadcast_ws_text(json.dumps({"type": "engine", "data": data}, separators=(",", ":")))
+            now = time.monotonic()
+            if STATE.ws_clients and (now - last_kpi_ts) >= 1.0:
+                kpis = await asyncio.to_thread(compute_efficiency_kpis)
+                await STATE._broadcast_ws_text(json.dumps({"type": "kpis", "data": kpis}, separators=(",", ":")))
+                last_kpi_ts = now
             delay = 0.25 if data.get("status") == "online" else 1.5
         except asyncio.CancelledError:
             raise
@@ -1124,6 +1154,310 @@ async def api_engine_metrics(engine: str | None = Query(default=None)) -> dict[s
     return await _fetch_engine_metrics(eng)
 
 
+def _nearest_rank_p99(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, int((0.99 * len(ordered) + 0.999999)) - 1))
+    return ordered[idx]
+
+
+def _read_eval_quant_loss(eval_path: Path | None = None) -> dict[str, Any]:
+    target = eval_path or STATE.eval_jsonl_path
+    if not target.exists() or target.stat().st_size == 0:
+        return {"value": None, "note": "No eval runs yet", "tag": "na", "last_power_w": None}
+    scores: dict[str, tuple[int, int]] = {}
+    last_qwen4_power_w: float | None = None
+    try:
+        for line in target.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            ev = rec.get("evals") or []
+            if not ev:
+                continue
+            passed = sum(1 for item in ev if item.get("passed"))
+            key = f"{rec.get('model','')}|{rec.get('kv','')}"
+            scores[key] = (passed, len(ev))
+            if "qwen4" in str(rec.get("model", "")).lower():
+                for kpi_row in rec.get("kpi") or ():
+                    pwr = (kpi_row.get("hw") or {}).get("gpu_power_peak_w")
+                    if kpi_row.get("name") == "kpi_codegen_256" and pwr:
+                        last_qwen4_power_w = float(pwr)
+    except Exception:
+        return {"value": None, "note": "Eval file unreadable", "tag": "na", "last_power_w": None}
+
+    # Prefer Qwen4-35B-A3B baseline delta (measured f16 vs q4_0), then Qwen3-0.6B.
+    for model, base_kv, cmp_kv in (
+        ("qwen4-35b-a3b", "f16", "q4_0"),
+        ("qwen4-35b-a3b", "f16", "q8_0"),
+        ("qwen3-0.6b", "f16", "q4_0"),
+    ):
+        bk = f"{model}|{base_kv}"
+        ck = f"{model}|{cmp_kv}"
+        if bk in scores and ck in scores:
+            bp, bt = scores[bk]
+            cp, ct = scores[ck]
+            loss_pp = round(((cp / max(ct, 1)) - (bp / max(bt, 1))) * 100.0, 1)
+            q3_note = ""
+            if "qwen3-0.6b|f16" in scores and "qwen3-0.6b|q4_0" in scores:
+                q3b = scores["qwen3-0.6b|f16"]
+                q3c = scores["qwen3-0.6b|q4_0"]
+                q3_note = f"; 0.6B q4_0: {q3c[0]}/{q3c[1]} vs {q3b[0]}/{q3b[1]}"
+            return {
+                "value": loss_pp,
+                "note": f"Qwen4 {cmp_kv} {cp}/{ct} vs {base_kv} {bp}/{bt}{q3_note}",
+                "tag": "measured",
+                "last_power_w": last_qwen4_power_w,
+            }
+    return {"value": None, "note": "Need baseline f16 & quant eval runs", "tag": "na", "last_power_w": last_qwen4_power_w}
+
+
+def compute_efficiency_kpis(
+    *,
+    slo_profile: str | None = None,
+    cost_per_kwh: float | None = None,
+) -> dict[str, Any]:
+    """Compute all 18 LLM serving & hardware efficiency KPIs honestly from real data."""
+    profile_key = slo_profile if slo_profile in SLO_PROFILES else STATE.slo_profile
+    prof = SLO_PROFILES[profile_key]
+    slo_ttft = float(prof["ttft_ms"])
+    slo_itl = float(prof["itl_ms"])
+    kwh_rate = float(cost_per_kwh if cost_per_kwh is not None else STATE.cost_per_kwh)
+
+    runs = read_recent_runs(limit=500, csv_path=STATE.csv_path)
+    hw = SAMPLER.latest()
+    eng = STATE.last_engine_metrics or {}
+    eng_online = eng.get("status") == "online"
+
+    ttfts = [float(r["ttft_ms"]) for r in runs if r.get("ttft_ms") is not None]
+    itls = [float(r["tpot_ms"]) for r in runs if r.get("tpot_ms") is not None]
+    dec_vals = [float(r["decode_tps"]) for r in runs if r.get("decode_tps") is not None and r["decode_tps"] > 0]
+    pre_vals = [float(r["prefill_tps"]) for r in runs if r.get("prefill_tps") is not None and r["prefill_tps"] > 0]
+
+    slo_eligible = [r for r in runs if r.get("ttft_ms") is not None and r.get("tpot_ms") is not None]
+    slo_pass = [r for r in slo_eligible if float(r["ttft_ms"]) <= slo_ttft and float(r["tpot_ms"]) <= slo_itl]
+    slo_pct = round((len(slo_pass) / len(slo_eligible)) * 100.0, 1) if slo_eligible else None
+
+    goodput_tps: float | None = None
+    if slo_pass:
+        pass_dec = [float(r["decode_tps"]) for r in slo_pass if r.get("decode_tps") is not None]
+        if pass_dec:
+            goodput_tps = round(sum(pass_dec) / len(slo_eligible), 2)
+    elif slo_eligible:
+        goodput_tps = 0.0
+
+    p99_ttft = round(_nearest_rank_p99(ttfts), 1) if ttfts else None
+    p99_itl = round(_nearest_rank_p99(itls), 2) if itls else None
+
+    latest_decode = eng.get("decode_tps") if eng_online and eng.get("decode_tps") is not None else (
+        STATE.last_active_decode_tps or (dec_vals[0] if dec_vals else None)
+    )
+    latest_prefill = eng.get("prefill_tps") if eng_online and eng.get("prefill_tps") is not None else (
+        pre_vals[0] if pre_vals else None
+    )
+
+    kv_ratio = eng.get("kv_cache_usage_ratio") if eng_online else None
+    kv_util_pct = round(float(kv_ratio) * 100.0, 1) if kv_ratio is not None else None
+
+    cache_denom = STATE.cache_hits_total + STATE.prompt_eval_total
+    prefix_hit_pct = round((STATE.cache_hits_total / cache_denom) * 100.0, 1) if cache_denom > 0 else None
+
+    uptime_min = max(1.0 / 60.0, (time.monotonic() - STATE.started_at) / 60.0)
+    deferred_live = int(eng.get("requests_deferred") or 0) if eng_online else 0
+    preemption_rate = round((STATE.preemptions_total + deferred_live) / uptime_min, 2)
+
+    eff_batch = int(eng["requests_processing"]) if eng_online and eng.get("requests_processing") is not None else STATE.active_turns
+
+    spec_accept_pct = (
+        round((STATE.draft_accepted_total / STATE.draft_total) * 100.0, 1)
+        if STATE.draft_total > 0
+        else None
+    )
+
+    quant_loss = _read_eval_quant_loss()
+
+    # Real hardware power & NVMe/PCIe metrics (avoid dividing active decode t/s by idle GPU wattage!)
+    live_pwr = hw.get("gpu_power_w")
+    eff_pwr = (
+        live_pwr
+        if (STATE.active_turns > 0 and live_pwr)
+        else (STATE.last_active_power_w or quant_loss.get("last_power_w") or live_pwr)
+    )
+
+    mem_ctrl = hw.get("mem_ctrl_util_pct")
+    # Also compute analytical GDDR6 utilization if GPU active decode is running
+    qwen4_latest = next((r for r in runs if "qwen4" in str(r.get("model", "")).lower() and r.get("decode_tps")), None)
+    model_is_35b = qwen4_latest is not None
+    # Active weight bytes per token: ~2.15 GB for Qwen4-35B-A3B AD-IQ4_XS (3.8B active * ~4.5 bpw)
+    active_bytes_gb = 2.15 if model_is_35b else 0.42
+    active_params_b = 3.8 if model_is_35b else 0.6
+    est_bw_pct = None
+    if latest_decode and latest_decode > 0 and model_is_35b:
+        est_bw_pct = round(min(100.0, ((float(qwen4_latest["decode_tps"]) if not eng_online else float(latest_decode)) * active_bytes_gb / GPU_PEAK_MEM_BW_GBS) * 100.0), 1)
+    mem_bw_pct = mem_ctrl if (STATE.active_turns > 0 and mem_ctrl is not None) else (est_bw_pct if est_bw_pct is not None else mem_ctrl)
+
+    # Arithmetic intensity (roofline analysis): 2 * active_params / bytes_moved_per_token
+    arith_intensity = round((2.0 * active_params_b) / active_bytes_gb, 2)
+    ridge_point = round((GPU_PEAK_FP16_TFLOPS * 1000.0) / GPU_PEAK_MEM_BW_GBS, 1)  # FLOP/B
+
+    # Interconnect overhead (real PCIe TX+RX MB/s vs measured 13.4 GB/s link)
+    ptx = hw.get("pcie_tx_mbs")
+    prx = hw.get("pcie_rx_mbs")
+    pcie_total_mbs = round((ptx or 0.0) + (prx or 0.0), 2) if (ptx is not None or prx is not None) else None
+    pcie_overhead_pct = (
+        round(min(100.0, (pcie_total_mbs / (PCIE_MEASURED_PROBE_GBS * 1024.0)) * 100.0), 2)
+        if pcie_total_mbs is not None
+        else None
+    )
+
+    # Tokens per joule & cost per 1M tokens (use active Qwen4 decode/power when idle)
+    ref_dec = float(eng["decode_tps"]) if (eng_online and eng.get("decode_tps")) else (
+        float(qwen4_latest["decode_tps"]) if qwen4_latest else (float(latest_decode) if latest_decode else None)
+    )
+    tok_per_joule = round(ref_dec / float(eff_pwr), 3) if (ref_dec and eff_pwr and float(eff_pwr) > 0) else None
+    cost_per_1m = (
+        round(((float(eff_pwr) / 1000.0) * (1_000_000.0 / ref_dec / 3600.0)) * kwh_rate, 3)
+        if (ref_dec and ref_dec > 0 and eff_pwr and float(eff_pwr) > 0)
+        else None
+    )
+
+    return {
+        "slo_profile": profile_key,
+        "slo_ttft_ms": slo_ttft,
+        "slo_itl_ms": slo_itl,
+        "cost_per_kwh": kwh_rate,
+        "sample_runs": len(runs),
+        "engine_online": eng_online,
+        "ridge_point_flop_b": ridge_point,
+        "gpu_peak_bw_gbs": GPU_PEAK_MEM_BW_GBS,
+        "pcie_probe_gbs": PCIE_MEASURED_PROBE_GBS,
+        "kpis": {
+            "goodput": {
+                "value": goodput_tps,
+                "unit": "tok/s",
+                "tag": "live" if eng_online else ("measured" if goodput_tps is not None else "na"),
+                "sub": f"{len(slo_pass)}/{len(slo_eligible)} SLO turns",
+            },
+            "slo_attainment": {
+                "value": slo_pct,
+                "unit": "%",
+                "tag": "measured" if slo_pct is not None else "na",
+                "sub": f"TTFT≤{int(slo_ttft/1000)}s · ITL≤{int(slo_itl)}ms",
+            },
+            "p99_ttft_ms": {
+                "value": p99_ttft,
+                "unit": "ms",
+                "tag": "measured" if p99_ttft is not None else "na",
+                "sub": f"n={len(ttfts)} turns",
+            },
+            "p99_itl_ms": {
+                "value": p99_itl,
+                "unit": "ms/tok",
+                "tag": "measured" if p99_itl is not None else "na",
+                "sub": f"n={len(itls)} turns",
+            },
+            "queueing_delay_ms": {
+                "value": round(STATE.queue_wait_ms_last, 2),
+                "unit": "ms",
+                "tag": "live",
+                "sub": f"deferred: {deferred_live}",
+            },
+            "prefill_tps": {
+                "value": round(float(latest_prefill), 1) if latest_prefill is not None else None,
+                "unit": "tok/s",
+                "tag": "live" if (eng_online and eng.get("prefill_tps") is not None) else ("measured" if latest_prefill is not None else "na"),
+                "sub": "Live /metrics" if eng_online else "Latest run",
+            },
+            "decode_tps": {
+                "value": round(float(latest_decode), 1) if latest_decode is not None else None,
+                "unit": "tok/s",
+                "tag": "live" if (eng_online and eng.get("decode_tps") is not None) else ("measured" if latest_decode is not None else "na"),
+                "sub": "Live /metrics" if eng_online else "Latest run",
+            },
+            "kv_cache_util_pct": {
+                "value": kv_util_pct,
+                "unit": "%",
+                "tag": "live" if kv_util_pct is not None else "na",
+                "sub": f"{eng.get('kv_cache_tokens')} tok" if eng_online and eng.get("kv_cache_tokens") is not None else "Engine offline",
+            },
+            "prefix_cache_hit_pct": {
+                "value": prefix_hit_pct,
+                "unit": "%",
+                "tag": "measured" if prefix_hit_pct is not None else "na",
+                "sub": f"{STATE.cache_hits_total}/{cache_denom} tok" if cache_denom > 0 else "No cached prompt yet",
+            },
+            "preemption_rate": {
+                "value": preemption_rate,
+                "unit": "/min",
+                "tag": "live",
+                "sub": f"{STATE.preemptions_total} aborted · {deferred_live} deferred",
+            },
+            "effective_batch_size": {
+                "value": eff_batch,
+                "unit": "slots",
+                "tag": "live",
+                "sub": "Single-slot (-np 1)" if eff_batch <= 1 else "Concurrent batch",
+            },
+            "spec_accept_pct": {
+                "value": spec_accept_pct,
+                "unit": "%",
+                "tag": "measured" if spec_accept_pct is not None else "na",
+                "sub": f"{STATE.draft_accepted_total}/{STATE.draft_total} drafts" if STATE.draft_total > 0 else "No drafter active",
+            },
+            "mem_bw_util_pct": {
+                "value": mem_bw_pct,
+                "unit": "%",
+                "tag": "live" if (STATE.active_turns > 0 and mem_ctrl is not None) else ("est" if est_bw_pct is not None else ("live" if mem_ctrl is not None else "na")),
+                "sub": f"NVML MC {mem_ctrl}% · {int(GPU_PEAK_MEM_BW_GBS)} GB/s" if mem_ctrl is not None else f"Peak {int(GPU_PEAK_MEM_BW_GBS)} GB/s",
+            },
+            "arithmetic_intensity": {
+                "value": arith_intensity,
+                "unit": "FLOP/B",
+                "tag": "est",
+                "sub": f"Ridge ~{int(ridge_point)} · Mem-bound",
+            },
+            "interconnect_overhead": {
+                "value": pcie_overhead_pct,
+                "unit": "%",
+                "tag": "live" if pcie_overhead_pct is not None else "na",
+                "sub": f"{pcie_total_mbs:.1f} MB/s · Gen{hw.get('pcie_gen') or '?'}x{hw.get('pcie_width') or '?'}" if pcie_total_mbs is not None else "PCIe idle",
+            },
+            "quant_accuracy_loss": {
+                "value": quant_loss["value"],
+                "unit": "pp",
+                "tag": quant_loss["tag"],
+                "sub": quant_loss["note"],
+            },
+            "cost_per_1m_tokens": {
+                "value": cost_per_1m,
+                "unit": "$/1M",
+                "tag": "est" if cost_per_1m is not None else "na",
+                "sub": f"${kwh_rate:.2f}/kWh @ {eff_pwr:.1f}W" if eff_pwr is not None else f"${kwh_rate:.2f}/kWh",
+            },
+            "tokens_per_joule": {
+                "value": tok_per_joule,
+                "unit": "tok/J",
+                "tag": "live" if (STATE.active_turns > 0 and tok_per_joule is not None) else ("est" if tok_per_joule is not None else "na"),
+                "sub": f"{ref_dec:.1f} t/s ÷ {eff_pwr:.1f}W" if (ref_dec and eff_pwr) else "Awaiting power/tps",
+            },
+        },
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/kpis")
+async def api_kpis(
+    slo: str | None = Query(default=None),
+    rate: float | None = Query(default=None, ge=0.0, le=5.0),
+) -> dict[str, Any]:
+    if slo in SLO_PROFILES:
+        STATE.slo_profile = slo
+    if rate is not None:
+        STATE.cost_per_kwh = float(rate)
+    return await asyncio.to_thread(compute_efficiency_kpis, slo_profile=STATE.slo_profile, cost_per_kwh=STATE.cost_per_kwh)
+
+
 @app.get("/api/recent_runs")
 async def api_recent_runs(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
     runs = await asyncio.to_thread(read_recent_runs, limit, STATE.csv_path)
@@ -1139,6 +1473,7 @@ async def ws_telemetry(ws: WebSocket) -> None:
             "type": "init",
             "hw": SAMPLER.latest(),
             "engine": STATE.last_engine_metrics or {"status": "offline", "engine": STATE.active_engine},
+            "kpis": await asyncio.to_thread(compute_efficiency_kpis),
             "sync": SAMPLER.sync_info(),
             "last_turn": STATE.last_turn,
         }
@@ -1169,6 +1504,21 @@ async def ws_telemetry(ws: WebSocket) -> None:
                     STATE.active_engine = eng
                     STATE.publish_event({"type": "engine_switched", "engine": eng})
                 except HTTPException:
+                    pass
+            elif cmd == "set_slo":
+                slo = str(msg.get("slo", "35b_moe"))
+                if slo in SLO_PROFILES:
+                    STATE.slo_profile = slo
+                    kpis = await asyncio.to_thread(compute_efficiency_kpis)
+                    await STATE._broadcast_ws_text(json.dumps({"type": "kpis", "data": kpis}, separators=(",", ":")))
+            elif cmd == "set_rate":
+                try:
+                    rate = float(msg.get("rate", DEFAULT_COST_PER_KWH_USD))
+                    if 0.0 <= rate <= 5.0:
+                        STATE.cost_per_kwh = rate
+                        kpis = await asyncio.to_thread(compute_efficiency_kpis)
+                        await STATE._broadcast_ws_text(json.dumps({"type": "kpis", "data": kpis}, separators=(",", ":")))
+                except (TypeError, ValueError):
                     pass
     except WebSocketDisconnect:
         pass
@@ -1400,6 +1750,7 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
         tool_names: list[str] = []
         content_has_text_tc = False
         tc_tail = ""
+        saw_done = False
 
         try:
             async for chunk in upstream.aiter_bytes():
@@ -1414,7 +1765,10 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                     if not line.startswith(b"data:"):
                         continue
                     data_bytes = line[5:].strip()
-                    if not data_bytes or data_bytes == b"[DONE]":
+                    if not data_bytes:
+                        continue
+                    if data_bytes == b"[DONE]":
+                        saw_done = True
                         continue
                     try:
                         evt = json.loads(data_bytes)
@@ -1426,8 +1780,11 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                             prompt_tokens = int(u["prompt_tokens"])
                         if u.get("completion_tokens") is not None:
                             completion_tokens = int(u["completion_tokens"])
+                        ptd = u.get("prompt_tokens_details")
+                        if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
+                            timings.setdefault("cache_n", int(ptd["cached_tokens"]))
                     if isinstance(evt.get("timings"), dict):
-                        timings = evt["timings"]
+                        timings = {**timings, **evt["timings"]}
                     has_subs = STATE.has_subscribers()
                     for ch in evt.get("choices") or ():
                         if not isinstance(ch, dict):
@@ -1468,6 +1825,18 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
         finally:
             t_end = time.perf_counter()
             STATE.active_turns = max(0, STATE.active_turns - 1)
+            if not saw_done and chunk_count == 0:
+                STATE.preemptions_total += 1
+            if timings.get("cache_n") is not None:
+                STATE.cache_hits_total += int(timings["cache_n"])
+            if timings.get("prompt_n") is not None:
+                STATE.prompt_eval_total += int(timings["prompt_n"])
+            elif prompt_tokens is not None:
+                STATE.prompt_eval_total += int(prompt_tokens)
+            if timings.get("draft_n") is not None:
+                STATE.draft_total += int(timings["draft_n"])
+            if timings.get("draft_n_accepted") is not None:
+                STATE.draft_accepted_total += int(timings["draft_n_accepted"])
             await upstream.aclose()
             eff_completion = completion_tokens if completion_tokens is not None else (chunk_count or None)
             tool_call_count = len(tool_indices) or (1 if content_has_text_tc else 0)
@@ -1480,6 +1849,10 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                 timings=timings,
             )
             hw = SAMPLER.latest()
+            if hw.get("gpu_power_w") is not None:
+                STATE.last_active_power_w = float(hw["gpu_power_w"])
+            if metrics["decode_tps"] is not None:
+                STATE.last_active_decode_tps = float(metrics["decode_tps"])
             ts = datetime.now(timezone.utc).isoformat()
             row = {
                 "timestamp": ts,
@@ -1503,7 +1876,10 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                 "ram_used_gb": hw.get("ram_used_gb"),
                 "source": "proxy",
             }
-            await asyncio.to_thread(append_benchmark_row, row)
+            try:
+                await asyncio.shield(asyncio.to_thread(append_benchmark_row, row))
+            except Exception:
+                pass
             STATE.publish_event({"type": "turn_done", "turn_id": turn_id, **row})
 
     return StreamingResponse(
