@@ -68,9 +68,29 @@ cd "../lean llm" && cargo test
 
 ## Measured Benchmarks (`benchmarks/results.csv` & `benchmarks/eval_runs.jsonl`)
 
-### Real Run Matrix — `unsloth/Qwen3-0.6B-GGUF` (`Q4_K_M`, `378.3 MiB`, `32K` ctx, RTX 3050 6 GB Laptop GPU)
+All runs captured live through `http://127.0.0.1:8787/v1/chat/completions` (`67` rows in `benchmarks/results.csv`, `9` full suites in `benchmarks/eval_runs.jsonl`, RTX 3050 6 GB Laptop GPU `sm_86`, ~`23.7 GiB` DDR5 RAM, `32K` context).
 
-Captured live through `http://127.0.0.1:8787/v1/chat/completions` (`29` logged proxy rows in `benchmarks/results.csv`, `4` full suite runs in `benchmarks/eval_runs.jsonl`):
+### `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`AD-IQ4_XS`, `33.00 GiB`, `32K` ctx)
+
+- **`llama.cpp CUDA0 b13604`:** `-ngl 99 --cpu-moe -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on -fa on -np 1 -ub 1024 --lora Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf --jinja --metrics`
+- **`Strata strata-q4-lite 0.1.89` (CUDA 13):** `trunk40-AD-IQ4_XS.gguf` + `AD-IQ3_S-00002-of-00002.gguf` (`Q4_0` PLE table, because `strata-q4-lite 0.1.89` rejects `AD-IQ4_XS` v6's `Q4_1` PLE shard 2) + `strata-pack` (`iq_pack.py --compat-bf16`, AVX-2) + `--spec 4 --prefill 1024 --vram-reserve-mib 1032` (no separate MTP drafter pack).
+
+| Engine / Config | KV | Short Dec (t/s) | 1K Prefill (t/s) | Codegen Dec (t/s) | Warm TTFT (ms) | VRAM Peak (MiB) | NVMe R Peak (MB/s) | PCIe RX Peak (MB/s) | Eval Score |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `llama.cpp CUDA0` | `f16` | **`12.54`** | `194.21` | **`16.76`** *(1K: `17.98`)* | **`1,517.1`** | `4,702` | `1,248.3` | `13,210.4` | **`5/5`** |
+| `llama.cpp CUDA0` | `q4_0` | `11.98` | `181.09` | `15.99` *(1K: `16.04`)* | `1,707.6` | **`4,144`** | `1,377.1` | `9,988.9` | **`5/5`** |
+| `llama.cpp CUDA0` | `q8_0` | `10.70` | `139.08` | `15.42` *(1K: `13.98`)* | `4,396.1` | `4,330` | `1,356.4` | `9,527.1` | **`5/5`** |
+| `Strata q4-lite` (`direct`) | `int8` | `6.20` | **`288.10`** | `6.50` | `3,374.4` | `5,770` | `6,483.9` | `14,689.3` | **`5/5`** |
+| `Strata q4-lite` (`mmap`) | `q4_0` | `6.20` | `—` | `6.20` | `8,318.4` | `5,671` | `5,754.5`* | `3,343.3` | **`5/5`** |
+
+*\*Note: One `kpi_codegen_256` sample in `strata-mmap-q4` recorded a `37,191 MB/s` burst counter delta; `5,754.5 MB/s` reflects the sustained `kpi_short_128` peak. `kpi_prefill_1k` in `strata-mmap-q4` returned `TTFT=2,011.8 ms` without `usage`/`timings` fields.*
+
+Key verified takeaways on **6 GB VRAM / 24 GB RAM**:
+- **Every `Qwen4-35B-A3B` config scored `5/5` (`25/25`)** on deterministic coding & structured tool-call evals (`tool_write_file`, `tool_shell_cmd`, `code_merge_intervals`, strict raw JSON `json_schema_strict`, `code_bugfix_binary_search`).
+- **Best overall daily driver: `llama.cpp CUDA0 b13604` with `-ctk f16 -ctv f16` (or `q4_0` for maximum VRAM headroom):** `Qwen4-35B-A3B` has only 10 attention layers (3:1 hybrid MoE), so even **`f16` @ `32K`** fits comfortably at **`4,702 / 6,144 MiB`** (`1,442 MiB` free) and delivers **`16.76–17.98 t/s` decode** (**`2.6–2.9×` faster than `Strata` without MTP** on this machine) with **`1,517 ms`** warm TTFT and **`8 s`** load time.
+- **Strata `strata-q4-lite` wins 1K prefill (`288.1 t/s`, `+48%` over `llama.cpp f16`):** Without an MTP drafter pack, Strata ran at `100%` GPU util, `5,671–5,770 MiB` VRAM, and heavy `5.7–6.5 GB/s` NVMe reads (`6.1–6.5 t/s` decode). Also, `strata-glimmer` (`v0.2.38`) targets `muse-glimmer` only, and `strata-q4-lite 0.1.89` rejects `AD-IQ4_XS` v6's `Q4_1` PLE shard 2 (solved here by pairing with `AD-IQ3_S`'s `Q4_0` shard 2).
+
+### `unsloth/Qwen3-0.6B-GGUF` (`Q4_K_M`, `378.3 MiB`, `32K` ctx)
 
 | Engine / Backend | KV (`-ctk`/`-ctv`) | Short Decode (t/s) | 1K Prefill (t/s) | Codegen Decode (t/s) | Min TTFT (ms) | VRAM Peak (MiB) | Eval Score |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -79,8 +99,4 @@ Captured live through `http://127.0.0.1:8787/v1/chat/completions` (`29` logged p
 | `llama.cpp` `CUDA0` (`b13604`) | `q4_0` | `185.58` | `8,321.33` | `213.45` | **`77.7`** | **`2,452`** | **`0/5`** *(gibberish collapse)* |
 | `llama.cpp` `Vulkan0` (`b11748`) | `q8_0` | `142.00` | `146.63` | `115.39` | `208.7` | `3,153` | **`4/5`** |
 
-Key verified findings:
-- **`q8_0` KV is the optimal 6 GB setting:** matches `f16` accuracy (`4/5` — only `json_schema_strict` wrapped JSON in markdown fences), saves **`1,635 MiB` VRAM** (`3,297` vs `4,932 MiB`), and avoids the severe **`q4_0` KV quality collapse (`0/5`)**.
-- **`CUDA0 b13604` vs WinGet `Vulkan0 b11748`:** **`1.87×` faster codegen decode** (`216.23` vs `115.39 t/s`) and **`58×` faster 1K prefill** (`8,517.75` vs `146.63 t/s`, cold shader compile stall dropped from `23,012.5 ms` to `438.9 ms` TTFT).
-- **Strata compatibility note:** `strata-glimmer` (`v0.2.38`, `D:\engines\strata\glimmer\strata-glimmer.exe`) explicitly targets `general.architecture='muse-glimmer'` only (refuses `qwen3` / `qwen4`). For **`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`**, Strata requires **`strata-q4-lite`** (see [scripts/download_qwen4.ps1](scripts/download_qwen4.ps1)).
-- **Pending 35B MoE benchmark:** `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`AD-IQ4_XS`, `33.00 GiB` 2 shards) was paused on slow link (`~1 MB/s`) with partial files preserved on `D:\models\qwen4-uncensored\`. Run `pwsh scripts/download_qwen4.ps1` (or `powershell -File scripts/download_qwen4.ps1`) to resume, then run `scripts/run_eval_suite.py` against both `llama.cpp CUDA0` and `strata-q4-lite`.
+Key takeaways: **`CUDA0 b13604` is `1.87×` faster on codegen decode and `58×` faster on 1K prefill** than WinGet `Vulkan0 b11748`, and **`q4_0` KV collapses `Qwen3-0.6B` to `0/5`** (while holding `5/5` on `Qwen4-35B-A3B`). Always validate KV quantization per model family with real evals.
