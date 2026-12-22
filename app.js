@@ -1791,6 +1791,47 @@ hf download ${model.repo}${cont}
     setTextFast('live-turn-preview', liveTurnText || (liveTurnStreaming ? 'Waiting for first token…' : 'Completed'));
   }
 
+  let selectedRunId = '';
+  let cachedRunsList = [];
+
+  function fmtShortTime(iso) {
+    if (!iso) return '';
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return '';
+    return dt.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function applyOffloadPanel(off, taskSuccess) {
+    if (!off) return;
+    const badge = $('offload-status-badge');
+    if (badge) {
+      const online = Boolean(off.engine_online);
+      badge.textContent = online ? 'Live' : (off.vram_used_mb != null ? 'Host live' : 'N/A');
+      badge.classList.toggle('source-measured', online);
+      badge.classList.toggle('source-stale', !online && off.vram_used_mb != null);
+    }
+    setTextFast('off-ngl', off.gpu_layers != null ? String(off.gpu_layers) : '\u2014');
+    const moeTxt = off.n_cpu_moe != null
+      ? `${off.n_cpu_moe} layers on CPU`
+      : (off.cpu_moe ? 'All MoE on CPU' : '\u2014');
+    setTextFast('off-moe', moeTxt);
+    setTextFast('off-vram', off.vram_used_mb != null ? `${fmtInt(off.vram_used_mb)} / ${fmtInt(off.vram_total_mb || 6144)} MiB` : '\u2014');
+    setTextFast('off-ram', off.ram_used_gb != null ? `${Number(off.ram_used_gb).toFixed(2)} / ${Number(off.ram_total_gb || 23.7).toFixed(1)} GiB` : '\u2014');
+    setTextFast('off-cpu', off.cpu_pct != null ? `${Math.round(Number(off.cpu_pct))}%` : '\u2014');
+    setTextFast('off-disk', off.disk_read_mbs != null ? `${Number(off.disk_read_mbs).toFixed(1)} MB/s` : '\u2014');
+    setTextFast('off-faults', off.hard_page_faults_s != null ? `${Number(off.hard_page_faults_s).toFixed(1)} /s` : '\u2014');
+    if (taskSuccess) {
+      const tp = taskSuccess.task_total > 0 ? `${taskSuccess.task_passed}/${taskSuccess.task_total} (${taskSuccess.task_success_pct}%)` : '\u2014';
+      const tl = taskSuccess.tool_total > 0 ? `${taskSuccess.tool_parsed}/${taskSuccess.tool_total} (${taskSuccess.tool_parsed_pct}%)` : '\u2014';
+      setTextFast('off-task-pass', tp);
+      setTextFast('off-tool-parse', tl);
+    }
+    const flagsTxt = off.flags_raw
+      ? `Flags: ${off.flags_raw}`
+      : (off.model ? `${off.model} ${off.quant || ''} ${off.kv ? `kv=${off.kv}` : ''} ${off.ubatch_size ? `-ub ${off.ubatch_size}` : ''} ${off.threads ? `-t ${off.threads}` : ''}`.trim() : 'No active engine flags reported yet.');
+    setTextFast('offload-flags', flagsTxt);
+  }
+
   function applyKpis(payload) {
     if (!payload || !payload.kpis) return;
     const map = payload.kpis;
@@ -1800,7 +1841,7 @@ hf download ${model.repo}${cont}
       p99_ttft_ms: (v) => fmtInt(v),
       p99_itl_ms: (v) => v.toFixed(1),
       queueing_delay_ms: (v) => v.toFixed(1),
-      effective_batch_size: (v) => String(Math.round(v)),
+      effective_batch_size: (v) => (Number.isInteger(v) ? String(v) : v.toFixed(2)),
       prefill_tps: (v) => v >= 100 ? fmtInt(v) : v.toFixed(1),
       decode_tps: (v) => v.toFixed(1),
       kv_cache_util_pct: (v) => v.toFixed(1),
@@ -1809,17 +1850,18 @@ hf download ${model.repo}${cont}
       spec_accept_pct: (v) => v.toFixed(1),
       mem_bw_util_pct: (v) => v.toFixed(1),
       arithmetic_intensity: (v) => v.toFixed(2),
-      interconnect_overhead: (v) => v.toFixed(2),
-      quant_accuracy_loss: (v) => (v > 0 ? `+${v.toFixed(0)}` : v.toFixed(0)),
-      cost_per_1m_tokens: (v) => v.toFixed(3),
+      pcie_utilization: (v) => v.toFixed(2),
+      quant_accuracy_loss: (v) => (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1)),
+      cost_per_1m_tokens: (v) => v.toFixed(4),
       tokens_per_joule: (v) => v.toFixed(3)
     };
-    const tagLabels = { live: 'Live', measured: 'Measured', est: 'Est.', na: 'N/A' };
+    const tagLabels = { live: 'Live', measured: 'Measured', estimated: 'Est.', est: 'Est.', stale: 'Stale', na: 'N/A' };
 
     for (const [key, item] of Object.entries(map)) {
       if (!item) continue;
       const valEl = document.querySelector(`[data-kpi-val="${key}"]`);
       const subEl = document.querySelector(`[data-kpi-sub="${key}"]`);
+      const metaEl = document.querySelector(`[data-kpi-meta="${key}"]`);
       const tagEl = document.querySelector(`[data-kpi-tag="${key}"]`);
       if (valEl) {
         const hasNum = item.value !== null && item.value !== undefined && Number.isFinite(Number(item.value));
@@ -1832,7 +1874,7 @@ hf download ${model.repo}${cont}
             if (n < 50) valEl.classList.add('is-danger');
             else if (n < 80) valEl.classList.add('is-warn');
           } else if (key === 'quant_accuracy_loss') {
-            if (n <= -20) valEl.classList.add('is-danger');
+            if (n <= -10) valEl.classList.add('is-danger');
             else if (n < 0) valEl.classList.add('is-warn');
           } else if (key === 'kv_cache_util_pct') {
             if (n >= 96) valEl.classList.add('is-danger');
@@ -1849,15 +1891,28 @@ hf download ${model.repo}${cont}
           subEl.title = sText;
         }
       }
+      if (metaEl) {
+        const nTxt = Number.isFinite(item.n) ? `n=${item.n}` : '';
+        const tTxt = fmtShortTime(item.timestamp);
+        const lowConf = item.low_confidence_p99 && item.n > 0 ? ' \u00b7 low conf.' : '';
+        const mText = [nTxt, tTxt].filter(Boolean).join(' \u00b7 ') + lowConf;
+        if (metaEl.textContent !== mText) {
+          metaEl.textContent = mText || 'n=0';
+          metaEl.title = item.reason ? `${item.reason}` : mText;
+        }
+      }
       if (tagEl) {
         const t = item.tag || 'na';
         const label = tagLabels[t] || 'N/A';
         if (tagEl.textContent !== label) tagEl.textContent = label;
-        tagEl.classList.remove('source-measured', 'source-partial');
+        tagEl.classList.remove('source-measured', 'source-partial', 'source-stale');
         if (t === 'live' || t === 'measured') tagEl.classList.add('source-measured');
-        else if (t === 'est') tagEl.classList.add('source-partial');
+        else if (t === 'estimated' || t === 'est') tagEl.classList.add('source-partial');
+        else if (t === 'stale') tagEl.classList.add('source-stale');
       }
     }
+
+    applyOffloadPanel(payload.offload, payload.task_success);
 
     if (payload.slo_profile) {
       const r = document.querySelector(`input[name="slo-profile"][value="${payload.slo_profile}"]`);
@@ -1867,13 +1922,118 @@ hf download ${model.repo}${cont}
       const inp = $('inp-kwh-rate');
       if (inp && document.activeElement !== inp) inp.value = Number(payload.cost_per_kwh).toFixed(2);
     }
-    const metaEl = $('kpi-matrix-meta');
-    if (metaEl) {
-      const n = payload.sample_runs || 0;
-      const engState = payload.engine_online ? 'engine online' : 'engine offline (showing last measured + live host)';
-      const txt = `18 live, measured & roofline metrics \u00b7 ${n} recorded turn${n === 1 ? '' : 's'} \u00b7 ${engState}`;
-      if (metaEl.textContent !== txt) metaEl.textContent = txt;
+    const hdrMeta = $('kpi-matrix-meta');
+    if (hdrMeta) {
+      const scope = payload.scope || {};
+      const excl = scope.excluded_rows > 0 ? ` (${scope.excluded_rows} other-config rows excluded)` : '';
+      const engState = payload.engine_online ? 'engine online' : 'engine offline';
+      const txt = `Scope: ${scope.label || 'auto'}${excl} \u00b7 ${payload.sample_runs || 0} turn${payload.sample_runs === 1 ? '' : 's'} \u00b7 ${engState}`;
+      if (hdrMeta.textContent !== txt) hdrMeta.textContent = txt;
     }
+  }
+
+  function fetchScopedKpis(extraParams = '') {
+    const qs = new URLSearchParams(extraParams);
+    if (selectedRunId) qs.set('run_id', selectedRunId);
+    const qStr = qs.toString();
+    fetch(`/api/kpis${qStr ? `?${qStr}` : ''}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((p) => p && applyKpis(p))
+      .catch(() => {});
+  }
+
+  function renderRunSelectors(runs) {
+    cachedRunsList = Array.isArray(runs) ? runs : [];
+    const scopeSel = $('run-scope-select');
+    const selA = $('cmp-run-a');
+    const selB = $('cmp-run-b');
+
+    if (scopeSel) {
+      const prev = selectedRunId;
+      scopeSel.innerHTML = '<option value="">Auto (latest config)</option>';
+      for (const r of cachedRunsList) {
+        const opt = document.createElement('option');
+        opt.value = r.run_id;
+        opt.textContent = `${r.label || r.run_id} (${r.n_turns || 0}t)`;
+        if (r.run_id === prev) opt.selected = true;
+        scopeSel.appendChild(opt);
+      }
+    }
+
+    if (selA && selB) {
+      const prevA = selA.value;
+      const prevB = selB.value;
+      selA.innerHTML = '';
+      selB.innerHTML = '';
+      if (cachedRunsList.length < 2) {
+        $('compare-empty').hidden = false;
+        $('compare-table-wrap').hidden = true;
+        $('compare-error').hidden = true;
+        return;
+      }
+      for (const r of cachedRunsList) {
+        const label = `${r.label || r.run_id} \u00b7 ${r.n_turns || 0}t`;
+        const oa = document.createElement('option');
+        oa.value = r.run_id;
+        oa.textContent = label;
+        const ob = oa.cloneNode(true);
+        selA.appendChild(oa);
+        selB.appendChild(ob);
+      }
+      selA.value = cachedRunsList.some((r) => r.run_id === prevA) ? prevA : cachedRunsList[1].run_id;
+      selB.value = cachedRunsList.some((r) => r.run_id === prevB) ? prevB : cachedRunsList[0].run_id;
+      loadRunComparison();
+    }
+  }
+
+  function loadRunsList() {
+    fetch('/api/runs')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && Array.isArray(d.runs)) renderRunSelectors(d.runs);
+      })
+      .catch(() => {});
+  }
+
+  function loadRunComparison() {
+    const selA = $('cmp-run-a');
+    const selB = $('cmp-run-b');
+    if (!selA || !selB || !selA.value || !selB.value) return;
+    $('compare-error').hidden = true;
+    fetch(`/api/compare?a=${encodeURIComponent(selA.value)}&b=${encodeURIComponent(selB.value)}`)
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((cmp) => {
+        $('compare-empty').hidden = true;
+        $('compare-table-wrap').hidden = false;
+        const fpA = cmp.before_fp || {};
+        const fpB = cmp.after_fp || {};
+        const fpLine = `Before: ${fpA.model || '?'} ${fpA.quant || ''} kv=${fpA.kv || '?'} · After: ${fpB.model || '?'} ${fpB.quant || ''} kv=${fpB.kv || '?'}`;
+        setTextFast('compare-fp-summary', fpLine);
+        const tbody = $('compare-tbody');
+        tbody.innerHTML = '';
+        for (const m of cmp.metrics || []) {
+          const tr = document.createElement('tr');
+          const bStr = m.before != null ? `${m.before} ${m.unit}` : '\u2014';
+          const aStr = m.after != null ? `${m.after} ${m.unit}` : '\u2014';
+          let cStr = '\u2014';
+          let cCls = '';
+          if (m.pct_change != null) {
+            cStr = `${m.pct_change > 0 ? '+' : ''}${m.pct_change}%`;
+            if (m.improved === true) cCls = 'delta-good';
+            else if (m.improved === false) cCls = 'delta-bad';
+          }
+          tr.innerHTML = `<th scope="row">${escapeHtml(m.label)}</th><td class="num-col mono tabular">${escapeHtml(bStr)}</td><td class="num-col mono tabular">${escapeHtml(aStr)}</td><td class="num-col mono tabular ${cCls}">${escapeHtml(cStr)}</td>`;
+          tbody.appendChild(tr);
+        }
+      })
+      .catch((err) => {
+        $('compare-table-wrap').hidden = true;
+        $('compare-error-detail').textContent = String(err.message || err);
+        $('compare-error').hidden = false;
+      });
   }
 
   function wireKpiTooltipsAndControls() {
@@ -1923,12 +2083,22 @@ hf download ${model.repo}${cont}
     document.querySelectorAll('input[name="slo-profile"]').forEach((el) => {
       el.addEventListener('change', () => {
         sendWs({ cmd: 'set_slo', slo: el.value });
-        fetch(`/api/kpis?slo=${encodeURIComponent(el.value)}`)
-          .then((r) => (r.ok ? r.json() : null))
-          .then((p) => p && applyKpis(p))
-          .catch(() => {});
+        fetchScopedKpis(`slo=${encodeURIComponent(el.value)}`);
       });
     });
+
+    const scopeSel = $('run-scope-select');
+    if (scopeSel) {
+      scopeSel.addEventListener('change', () => {
+        selectedRunId = scopeSel.value;
+        fetchScopedKpis();
+      });
+    }
+
+    const cmpA = $('cmp-run-a');
+    const cmpB = $('cmp-run-b');
+    if (cmpA) cmpA.addEventListener('change', loadRunComparison);
+    if (cmpB) cmpB.addEventListener('change', loadRunComparison);
 
     const rateInp = $('inp-kwh-rate');
     if (rateInp) {
@@ -1939,10 +2109,7 @@ hf download ${model.repo}${cont}
         clearTimeout(rateTimer);
         rateTimer = setTimeout(() => {
           sendWs({ cmd: 'set_rate', rate: v });
-          fetch(`/api/kpis?rate=${encodeURIComponent(v)}`)
-            .then((r) => (r.ok ? r.json() : null))
-            .then((p) => p && applyKpis(p))
-            .catch(() => {});
+          fetchScopedKpis(`rate=${encodeURIComponent(v)}`);
         }, 180);
       });
     }
@@ -1955,7 +2122,7 @@ hf download ${model.repo}${cont}
     if (msg.type === 'hw' && msg.data) {
       queueHwFrame(msg.data);
     } else if (msg.type === 'kpis' && msg.data) {
-      applyKpis(msg.data);
+      if (!selectedRunId) applyKpis(msg.data);
     } else if (msg.type === 'init') {
       if (msg.hw) queueHwFrame(msg.hw);
       if (msg.engine) applyLiveEngine(msg.engine);
@@ -2032,6 +2199,7 @@ hf download ${model.repo}${cont}
           }
         })
         .catch(() => { /* bridge standalone */ });
+      loadRunsList();
     });
     ws.addEventListener('message', handleWsMessage);
     ws.addEventListener('close', () => {
