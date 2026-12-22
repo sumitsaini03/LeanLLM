@@ -66,10 +66,21 @@ Every `qagent` request through `http://127.0.0.1:8787/v1/chat/completions` strea
 cd "../lean llm" && cargo test
 ```
 
-## Measured Benchmarks (`benchmarks/results.csv`)
+## Measured Benchmarks (`benchmarks/results.csv` & `benchmarks/eval_runs.jsonl`)
 
-No real `.gguf` end-to-end runs have been recorded in `benchmarks/results.csv` yet (no local `.gguf` model shards are present on disk; `C:` has ~16 GB free while `D:` has ~196 GB free). Mocked proxy smoke-test measurements are intentionally excluded from `benchmarks/results.csv`.
+### Real Run Matrix — `unsloth/Qwen3-0.6B-GGUF` (`Q4_K_M`, `378.3 MiB`, `32K` ctx, RTX 3050 6 GB Laptop GPU)
 
-Once you run prompts through `qagent -> http://127.0.0.1:8787/v1 -> llama-server.exe`, real rows will populate `benchmarks/results.csv` automatically with columns:
+Captured live through `http://127.0.0.1:8787/v1/chat/completions` (`29` logged proxy rows in `benchmarks/results.csv`, `4` full suite runs in `benchmarks/eval_runs.jsonl`):
 
-`timestamp,engine,model,quant,kv,ctx,stream,ttft_ms,tpot_ms,prefill_tps,decode_tps,prompt_tokens,completion_tokens,tool_calls,vram_used_mb,vram_total_mb,gpu_util_pct,gpu_temp_c,ram_used_gb,source`
+| Engine / Backend | KV (`-ctk`/`-ctv`) | Short Decode (t/s) | 1K Prefill (t/s) | Codegen Decode (t/s) | Min TTFT (ms) | VRAM Peak (MiB) | Eval Score |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `llama.cpp` `CUDA0` (`b13604`) | `q8_0` | `166.85` | `8,517.75` | **`216.23`** | `129.8` | `3,297` | **`4/5`** |
+| `llama.cpp` `CUDA0` (`b13604`) | `f16` | `191.43` | **`9,425.51`** | `213.17` | `187.3` | `4,932` | **`4/5`** |
+| `llama.cpp` `CUDA0` (`b13604`) | `q4_0` | `185.58` | `8,321.33` | `213.45` | **`77.7`** | **`2,452`** | **`0/5`** *(gibberish collapse)* |
+| `llama.cpp` `Vulkan0` (`b11748`) | `q8_0` | `142.00` | `146.63` | `115.39` | `208.7` | `3,153` | **`4/5`** |
+
+Key verified findings:
+- **`q8_0` KV is the optimal 6 GB setting:** matches `f16` accuracy (`4/5` — only `json_schema_strict` wrapped JSON in markdown fences), saves **`1,635 MiB` VRAM** (`3,297` vs `4,932 MiB`), and avoids the severe **`q4_0` KV quality collapse (`0/5`)**.
+- **`CUDA0 b13604` vs WinGet `Vulkan0 b11748`:** **`1.87×` faster codegen decode** (`216.23` vs `115.39 t/s`) and **`58×` faster 1K prefill** (`8,517.75` vs `146.63 t/s`, cold shader compile stall dropped from `23,012.5 ms` to `438.9 ms` TTFT).
+- **Strata compatibility note:** `strata-glimmer` (`v0.2.38`, `D:\engines\strata\glimmer\strata-glimmer.exe`) explicitly targets `general.architecture='muse-glimmer'` only (refuses `qwen3` / `qwen4`). For **`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`**, Strata requires **`strata-q4-lite`** (see [scripts/download_qwen4.ps1](scripts/download_qwen4.ps1)).
+- **Pending 35B MoE benchmark:** `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`AD-IQ4_XS`, `33.00 GiB` 2 shards) was paused on slow link (`~1 MB/s`) with partial files preserved on `D:\models\qwen4-uncensored\`. Run `pwsh scripts/download_qwen4.ps1` (or `powershell -File scripts/download_qwen4.ps1`) to resume, then run `scripts/run_eval_suite.py` against both `llama.cpp CUDA0` and `strata-q4-lite`.

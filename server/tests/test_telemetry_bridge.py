@@ -20,6 +20,7 @@ from server import telemetry_bridge as tb
 def test_hardware_pynvml_to_nvidia_smi_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(tb._nvml_state, "initialized", False)
     monkeypatch.setitem(tb._nvml_state, "failed", True)
+    monkeypatch.setitem(tb._nvml_state, "failed_at", 1e18)
     monkeypatch.setitem(tb._nvml_state, "module", None)
     monkeypatch.setitem(tb._nvml_state, "handle", None)
     monkeypatch.setitem(tb._nvml_state, "last_smi", None)
@@ -46,6 +47,7 @@ def test_hardware_pynvml_to_nvidia_smi_fallback(monkeypatch: pytest.MonkeyPatch)
 def test_hardware_total_unavailable_fallback_no_crash(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(tb._nvml_state, "initialized", False)
     monkeypatch.setitem(tb._nvml_state, "failed", True)
+    monkeypatch.setitem(tb._nvml_state, "failed_at", 1e18)
     monkeypatch.setitem(tb._nvml_state, "module", None)
     monkeypatch.setitem(tb._nvml_state, "handle", None)
     monkeypatch.setitem(tb._nvml_state, "last_smi", None)

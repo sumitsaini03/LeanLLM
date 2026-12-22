@@ -91,6 +91,7 @@ _csv_lock = threading.Lock()
 _nvml_state: dict[str, Any] = {
     "initialized": False,
     "failed": False,
+    "failed_at": 0.0,
     "module": None,
     "handle": None,
     "gpu_name": None,
@@ -137,7 +138,11 @@ if sys.platform == "win32":
 
 def _ensure_nvml() -> bool:
     if _nvml_state["failed"]:
-        return False
+        # Retry NVML after 30s so transient sleep/wake GPU resets self-heal.
+        if (time.perf_counter() - _nvml_state.get("failed_at", 0.0)) < 30.0:
+            return False
+        _nvml_state["failed"] = False
+        _nvml_state["initialized"] = False
     if _nvml_state["initialized"]:
         return True
     try:
@@ -160,6 +165,7 @@ def _ensure_nvml() -> bool:
             pass
         _nvml_state.update({
             "initialized": True,
+            "failed": False,
             "module": pynvml,
             "handle": handle,
             "gpu_name": gpu_name,
@@ -169,6 +175,8 @@ def _ensure_nvml() -> bool:
         return True
     except Exception:
         _nvml_state["failed"] = True
+        _nvml_state["initialized"] = False
+        _nvml_state["failed_at"] = time.perf_counter()
         return False
 
 
@@ -225,6 +233,8 @@ def _read_gpu_pynvml() -> dict[str, Any] | None:
         }
     except Exception:
         _nvml_state["failed"] = True
+        _nvml_state["initialized"] = False
+        _nvml_state["failed_at"] = time.perf_counter()
         return None
 
 
