@@ -17,8 +17,13 @@ from server import telemetry_bridge as tb
 # Hardware telemetry & fallback tests
 # ---------------------------------------------------------------------------
 
-def test_hardware_pynvml_to_nvidia_smi_fallback() -> None:
-    tb._nvml_state.update({"initialized": False, "failed": True, "module": None, "handle": None})
+def test_hardware_pynvml_to_nvidia_smi_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(tb._nvml_state, "initialized", False)
+    monkeypatch.setitem(tb._nvml_state, "failed", True)
+    monkeypatch.setitem(tb._nvml_state, "module", None)
+    monkeypatch.setitem(tb._nvml_state, "handle", None)
+    monkeypatch.setitem(tb._nvml_state, "last_smi", None)
+    monkeypatch.setitem(tb._nvml_state, "last_smi_ts", 0.0)
     fake_proc = MagicMock(
         returncode=0,
         stdout="NVIDIA GeForce RTX 3050 6GB Laptop GPU, 1450, 6144, 12, 48.0\n",
@@ -38,8 +43,13 @@ def test_hardware_pynvml_to_nvidia_smi_fallback() -> None:
     assert hw["ram_total_gb"] == 24.0
 
 
-def test_hardware_total_unavailable_fallback_no_crash() -> None:
-    tb._nvml_state.update({"initialized": False, "failed": True, "module": None, "handle": None})
+def test_hardware_total_unavailable_fallback_no_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(tb._nvml_state, "initialized", False)
+    monkeypatch.setitem(tb._nvml_state, "failed", True)
+    monkeypatch.setitem(tb._nvml_state, "module", None)
+    monkeypatch.setitem(tb._nvml_state, "handle", None)
+    monkeypatch.setitem(tb._nvml_state, "last_smi", None)
+    monkeypatch.setitem(tb._nvml_state, "last_smi_ts", 0.0)
     with patch("server.telemetry_bridge.subprocess.run", side_effect=FileNotFoundError("no nvidia-smi")), patch(
         "server.telemetry_bridge.psutil.virtual_memory", side_effect=RuntimeError("psutil error")
     ):
@@ -298,3 +308,57 @@ def test_proxy_streaming_and_non_streaming_record_csv_and_events(tmp_path: Path,
         assert "turn_done" in ev_types
     finally:
         tb.STATE.remove_subscriber(sub)
+
+
+def test_bento_routes_and_font_traversal_blocked() -> None:
+    with TestClient(tb.app) as client:
+        r_root = client.get("/")
+        assert r_root.status_code == 200
+        assert "VRAM Budget" in r_root.text
+        assert "styles.css" in r_root.text
+
+        assert client.get("/styles.css").status_code == 200
+        assert client.get("/app.js").status_code == 200
+        assert client.get("/assets/fonts/jetbrains-mono-latin.woff2").status_code == 200
+        assert client.get("/assets/fonts/../../server/telemetry_bridge.py").status_code == 404
+
+        r_legacy = client.get("/cockpit")
+        assert r_legacy.status_code == 200
+        assert "TELEMETRY COCKPIT" in r_legacy.text
+
+
+def test_websocket_telemetry_ping_and_sync_rate() -> None:
+    with TestClient(tb.app) as client:
+        hw = client.get("/api/hardware").json()
+        assert "sample_us" in hw
+        assert "ram_used_gb" in hw
+        assert "disk_read_mbs" in hw
+
+        bad = client.post("/api/sync_rate", json={"mode": "999"})
+        assert bad.status_code == 400
+
+        with client.websocket_connect("/ws/telemetry") as ws:
+            init = ws.receive_json()
+            assert init["type"] == "init"
+            assert "hw" in init
+            assert "sync" in init
+
+            ws.send_json({"cmd": "set_hz", "mode": "100"})
+            ws.send_json({"cmd": "ping", "t": 123.5})
+
+            saw_pong = False
+            saw_100 = False
+            for _ in range(12):
+                msg = ws.receive_json()
+                if msg.get("type") == "pong" and msg.get("t") == 123.5:
+                    saw_pong = True
+                if msg.get("type") == "sync_rate" and msg.get("data", {}).get("mode") == "100":
+                    saw_100 = True
+                if saw_pong and saw_100:
+                    break
+            assert saw_pong
+            assert saw_100
+
+        # Reset back to auto mode
+        client.post("/api/sync_rate", json={"mode": "auto"})
+        assert client.get("/api/sync_rate").json()["mode"] == "auto"

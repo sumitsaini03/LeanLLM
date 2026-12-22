@@ -1,24 +1,34 @@
-"""LeanLLM-6GB Local Telemetry Bridge & OpenAI-Compatible Proxy.
+"""LeanLLM-6GB High-Frequency Telemetry Bridge & OpenAI-Compatible Proxy.
 
 Runs on 127.0.0.1:8787 (default):
-  - GET  /                     -> serves server/static/index.html
-  - GET  /api/hardware         -> live GPU (pynvml -> nvidia-smi fallback) & RAM (psutil)
-  - GET  /api/engine/metrics   -> normalized llama.cpp /metrics or Strata /v1/telemetry
+  - GET  /                     -> serves root minimalist bento dashboard (index.html)
+  - GET  /styles.css, /app.js, /assets/fonts/* -> static assets for bento dashboard
+  - GET  /cockpit              -> serves legacy maximalist 3-tab cockpit (server/static/index.html)
+  - WS   /ws/telemetry         -> low-latency push stream (1..100 Hz adaptive, ping/pong RTT)
+  - GET  /api/hardware         -> instant O(1) snapshot from dual-tier NVML/Win32/disk sampler
+  - GET/POST /api/sync_rate    -> inspect or pin hardware telemetry cadence (1|10|50|100 Hz or auto)
+  - GET  /api/engine/metrics   -> normalized llama.cpp /metrics or Strata /v1/telemetry (pooled HTTP)
   - GET  /api/recent_runs      -> recent rows from benchmarks/results.csv
   - GET  /api/events           -> SSE live stream of qagent turns through /v1/chat/completions
   - GET/POST /api/active_engine-> read or switch active local engine (llama_cpp | strata)
-  - GET  /health, /v1/models, /props -> pass-through for qagent health & n_ctx discovery
-  - POST /v1/chat/completions  -> streaming SSE & non-streaming proxy with exact TTFT/TPOT/TPS/tool counting
+  - GET  /health, /v1/models, /props -> pooled pass-through for qagent health & n_ctx discovery
+  - POST /v1/chat/completions  -> streaming SSE & non-streaming proxy with zero hot-path blocking
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextlib
 import csv
+import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import re
+import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -28,18 +38,22 @@ from typing import Any, AsyncIterator
 
 import httpx
 import psutil
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-STATIC_INDEX = Path(__file__).resolve().parent / "static" / "index.html"
+BENTO_INDEX = REPO_ROOT / "index.html"
+BENTO_STYLES = REPO_ROOT / "styles.css"
+BENTO_APP = REPO_ROOT / "app.js"
+BENTO_FONTS_DIR = (REPO_ROOT / "assets" / "fonts").resolve()
+LEGACY_COCKPIT = Path(__file__).resolve().parent / "static" / "index.html"
 DEFAULT_CSV_PATH = REPO_ROOT / "benchmarks" / "results.csv"
 
+ALLOWED_SYNC_HZ = (1, 10, 50, 100)
 ENGINE_URLS: dict[str, str] = {
     "llama_cpp": os.environ.get("LLAMA_CPP_URL", "http://127.0.0.1:8080").rstrip("/"),
     "strata": os.environ.get("STRATA_URL", "http://127.0.0.1:8095").rstrip("/"),
 }
-
 ENGINE_LABELS: dict[str, str] = {
     "llama_cpp": "llama.cpp",
     "strata": "Strata PLE",
@@ -71,95 +85,142 @@ CSV_COLUMNS = [
 _PROM_LINE_RE = re.compile(
     r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
 )
+_TEXT_TOOL_RE = re.compile(r"<tool_call>|<function=")
 
 _csv_lock = threading.Lock()
-_nvml_state: dict[str, Any] = {"initialized": False, "failed": False, "module": None, "handle": None}
+_nvml_state: dict[str, Any] = {
+    "initialized": False,
+    "failed": False,
+    "module": None,
+    "handle": None,
+    "gpu_name": None,
+    "power_limit_w": None,
+    "driver_version": None,
+    "last_smi_ts": 0.0,
+    "last_smi": None,
+}
+_win32_psapi = None
+_perf_struct_cls = None
 
+if sys.platform == "win32":
+    class _PERFORMANCE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD),
+            ("CommitTotal", ctypes.c_size_t),
+            ("CommitLimit", ctypes.c_size_t),
+            ("CommitPeak", ctypes.c_size_t),
+            ("PhysicalTotal", ctypes.c_size_t),
+            ("PhysicalAvailable", ctypes.c_size_t),
+            ("SystemCache", ctypes.c_size_t),
+            ("KernelTotal", ctypes.c_size_t),
+            ("KernelPaged", ctypes.c_size_t),
+            ("KernelNonpaged", ctypes.c_size_t),
+            ("PageSize", ctypes.c_size_t),
+            ("HandleCount", wt.DWORD),
+            ("ProcessCount", wt.DWORD),
+            ("ThreadCount", wt.DWORD),
+        ]
 
-@dataclass
-class BridgeState:
-    active_engine: str = os.environ.get("LEANLLM_DEFAULT_ENGINE", "llama_cpp")
-    csv_path: Path = field(
-        default_factory=lambda: Path(os.environ.get("LEANLLM_RESULTS_CSV", str(DEFAULT_CSV_PATH)))
-    )
-    engine_urls: dict[str, str] = field(default_factory=lambda: dict(ENGINE_URLS))
-    subscribers: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
-    last_turn: dict[str, Any] | None = None
-    _sub_lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def normalize_engine(self, engine: str | None) -> str:
-        if not engine:
-            return self.active_engine if self.active_engine in self.engine_urls else "llama_cpp"
-        key = engine.strip().lower().replace("-", "_").replace(".", "_")
-        if key in ("llama", "llama_cpp", "llamacpp"):
-            return "llama_cpp"
-        if key in ("strata", "strata_ple"):
-            return "strata"
-        raise HTTPException(status_code=400, detail=f"Unsupported engine '{engine}'. Expected llama_cpp or strata.")
-
-    def add_subscriber(self) -> asyncio.Queue[dict[str, Any]]:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
-        with self._sub_lock:
-            self.subscribers.append(q)
-        return q
-
-    def remove_subscriber(self, q: asyncio.Queue[dict[str, Any]]) -> None:
-        with self._sub_lock:
-            if q in self.subscribers:
-                self.subscribers.remove(q)
-
-    def publish_event(self, event: dict[str, Any]) -> None:
-        if event.get("type") in ("turn_done", "turn_error"):
-            self.last_turn = event
-        with self._sub_lock:
-            subs = list(self.subscribers)
-        for q in subs:
-            if q.full():
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                pass
-
-
-STATE = BridgeState()
-app = FastAPI(title="LeanLLM-6GB Telemetry Bridge", version="1.0.0")
+    try:
+        _win32_psapi = ctypes.WinDLL("psapi")
+        _win32_psapi.GetPerformanceInfo.argtypes = [ctypes.POINTER(_PERFORMANCE_INFORMATION), wt.DWORD]
+        _win32_psapi.GetPerformanceInfo.restype = wt.BOOL
+        _perf_struct_cls = _PERFORMANCE_INFORMATION
+    except Exception:
+        _win32_psapi = None
+        _perf_struct_cls = None
 
 
 # ---------------------------------------------------------------------------
-# Hardware telemetry (pynvml -> nvidia-smi fallback -> graceful unavailable)
+# Hardware telemetry (persistent NVML + Win32 kernel + disk I/O + fallback)
 # ---------------------------------------------------------------------------
+
+def _ensure_nvml() -> bool:
+    if _nvml_state["failed"]:
+        return False
+    if _nvml_state["initialized"]:
+        return True
+    try:
+        import pynvml  # type: ignore[import-untyped]
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        raw_name = pynvml.nvmlDeviceGetName(handle)
+        gpu_name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
+        power_limit_w = None
+        try:
+            power_limit_w = round(pynvml.nvmlDeviceGetEnforcedPowerLimit(handle) / 1000.0, 1)
+        except Exception:
+            pass
+        driver_version = None
+        try:
+            raw_drv = pynvml.nvmlSystemGetDriverVersion()
+            driver_version = raw_drv.decode("utf-8", errors="replace") if isinstance(raw_drv, bytes) else str(raw_drv)
+        except Exception:
+            pass
+        _nvml_state.update({
+            "initialized": True,
+            "module": pynvml,
+            "handle": handle,
+            "gpu_name": gpu_name,
+            "power_limit_w": power_limit_w,
+            "driver_version": driver_version,
+        })
+        return True
+    except Exception:
+        _nvml_state["failed"] = True
+        return False
+
 
 def _read_gpu_pynvml() -> dict[str, Any] | None:
-    if _nvml_state["failed"]:
+    if not _ensure_nvml():
         return None
     try:
-        if not _nvml_state["initialized"]:
-            import pynvml  # type: ignore[import-untyped]
-
-            pynvml.nvmlInit()
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            _nvml_state.update({"initialized": True, "module": pynvml, "handle": handle})
-
         pynvml = _nvml_state["module"]
         handle = _nvml_state["handle"]
         mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
         util = pynvml.nvmlDeviceGetUtilizationRates(handle)
         temp = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
-        raw_name = pynvml.nvmlDeviceGetName(handle)
-        gpu_name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
         used_mb = round(mem.used / (1024 * 1024))
         total_mb = round(mem.total / (1024 * 1024))
+
+        power_w = None
+        try:
+            power_w = round(pynvml.nvmlDeviceGetPowerUsage(handle) / 1000.0, 1)
+        except Exception:
+            pass
+
+        sm_clock = None
+        mem_clock = None
+        try:
+            sm_clock = int(pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM))
+            mem_clock = int(pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_MEM))
+        except Exception:
+            pass
+
+        pcie_gen = None
+        pcie_width = None
+        try:
+            pcie_gen = int(pynvml.nvmlDeviceGetCurrPcieLinkGeneration(handle))
+            pcie_width = int(pynvml.nvmlDeviceGetCurrPcieLinkWidth(handle))
+        except Exception:
+            pass
+
         return {
-            "gpu_name": gpu_name,
+            "gpu_name": _nvml_state["gpu_name"] or "NVIDIA GPU",
+            "driver_version": _nvml_state["driver_version"],
             "vram_used_mb": used_mb,
             "vram_total_mb": total_mb,
             "vram_free_mb": max(0, total_mb - used_mb),
             "gpu_util_pct": int(util.gpu),
+            "mem_ctrl_util_pct": int(util.memory),
             "gpu_temp_c": round(float(temp), 1),
+            "gpu_power_w": power_w,
+            "gpu_power_limit_w": _nvml_state["power_limit_w"],
+            "sm_clock_mhz": sm_clock,
+            "mem_clock_mhz": mem_clock,
+            "pcie_gen": pcie_gen,
+            "pcie_width": pcie_width,
             "gpu_source": "pynvml",
         }
     except Exception:
@@ -167,7 +228,25 @@ def _read_gpu_pynvml() -> dict[str, Any] | None:
         return None
 
 
+def _read_pcie_throughput() -> tuple[float | None, float | None]:
+    """Read NVML PCIe TX/RX throughput (slow ~25-27 ms/call hardware window; keep off hot path)."""
+    if not _ensure_nvml():
+        return None, None
+    try:
+        pynvml = _nvml_state["module"]
+        handle = _nvml_state["handle"]
+        # NVML returns KB/s
+        tx_kb = pynvml.nvmlDeviceGetPcieThroughput(handle, pynvml.NVML_PCIE_UTIL_TX_BYTES)
+        rx_kb = pynvml.nvmlDeviceGetPcieThroughput(handle, pynvml.NVML_PCIE_UTIL_RX_BYTES)
+        return round(tx_kb / 1024.0, 2), round(rx_kb / 1024.0, 2)
+    except Exception:
+        return None, None
+
+
 def _read_gpu_nvidia_smi() -> dict[str, Any] | None:
+    now = time.perf_counter()
+    if _nvml_state["last_smi"] is not None and (now - _nvml_state["last_smi_ts"]) < 0.8:
+        return _nvml_state["last_smi"]
     try:
         proc = subprocess.run(
             [
@@ -188,28 +267,108 @@ def _read_gpu_nvidia_smi() -> dict[str, Any] | None:
             return None
         used_mb = round(float(parts[1]))
         total_mb = round(float(parts[2]))
-        return {
+        result = {
             "gpu_name": parts[0],
             "vram_used_mb": used_mb,
             "vram_total_mb": total_mb,
             "vram_free_mb": max(0, total_mb - used_mb),
             "gpu_util_pct": round(float(parts[3])),
+            "mem_ctrl_util_pct": None,
             "gpu_temp_c": round(float(parts[4]), 1),
+            "gpu_power_w": None,
+            "gpu_power_limit_w": None,
+            "sm_clock_mhz": None,
+            "mem_clock_mhz": None,
+            "pcie_gen": None,
+            "pcie_width": None,
             "gpu_source": "nvidia-smi",
         }
+        _nvml_state["last_smi"] = result
+        _nvml_state["last_smi_ts"] = now
+        return result
     except Exception:
         return None
 
 
-def get_hardware_metrics() -> dict[str, Any]:
-    """Return real-time GPU and host RAM metrics with resilient fallbacks."""
+def _read_kernel_memory() -> dict[str, Any]:
+    if _win32_psapi is None or _perf_struct_cls is None:
+        return {}
+    try:
+        pi = _perf_struct_cls()
+        pi.cb = ctypes.sizeof(pi)
+        if not _win32_psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
+            return {}
+        page = pi.PageSize
+        gib = 1024 ** 3
+        mib = 1024 ** 2
+        return {
+            "commit_used_gb": round((pi.CommitTotal * page) / gib, 2),
+            "commit_limit_gb": round((pi.CommitLimit * page) / gib, 2),
+            "sys_cache_gb": round((pi.SystemCache * page) / gib, 2),
+            "kernel_paged_mb": round((pi.KernelPaged * page) / mib),
+            "kernel_nonpaged_mb": round((pi.KernelNonpaged * page) / mib),
+            "process_count": int(pi.ProcessCount),
+            "thread_count": int(pi.ThreadCount),
+        }
+    except Exception:
+        return {}
+
+
+def _read_disk_space() -> list[dict[str, Any]]:
+    drives: list[dict[str, Any]] = []
+    if sys.platform == "win32":
+        candidates = ["C:\\", "D:\\"]
+        try:
+            parts = psutil.disk_partitions(all=False)
+            seen = set()
+            candidates = []
+            for p in parts:
+                if "cdrom" in p.opts.lower() or not p.fstype:
+                    continue
+                mp = p.mountpoint
+                if mp not in seen:
+                    seen.add(mp)
+                    candidates.append(mp)
+        except Exception:
+            pass
+    else:
+        candidates = ["/"]
+
+    for mp in candidates[:4]:
+        try:
+            du = psutil.disk_usage(mp)
+            drives.append({
+                "mount": mp.rstrip("\\") if len(mp) > 1 else mp,
+                "free_gb": round(du.free / (1024 ** 3), 1),
+                "total_gb": round(du.total / (1024 ** 3), 1),
+                "used_pct": round(du.percent, 1),
+            })
+        except Exception:
+            continue
+    return drives
+
+
+def get_hardware_metrics(
+    *,
+    disk_prev: dict[str, Any] | None = None,
+    slow_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return real-time GPU, kernel memory, CPU, and disk I/O snapshot."""
+    t0 = time.perf_counter()
     gpu = _read_gpu_pynvml() or _read_gpu_nvidia_smi() or {
         "gpu_name": "unavailable",
         "vram_used_mb": None,
         "vram_total_mb": None,
         "vram_free_mb": None,
         "gpu_util_pct": None,
+        "mem_ctrl_util_pct": None,
         "gpu_temp_c": None,
+        "gpu_power_w": None,
+        "gpu_power_limit_w": None,
+        "sm_clock_mhz": None,
+        "mem_clock_mhz": None,
+        "pcie_gen": None,
+        "pcie_width": None,
         "gpu_source": "unavailable",
     }
 
@@ -217,16 +376,406 @@ def get_hardware_metrics() -> dict[str, Any]:
         vm = psutil.virtual_memory()
         ram_used_gb = round(vm.used / (1024 ** 3), 2)
         ram_total_gb = round(vm.total / (1024 ** 3), 2)
+        ram_avail_gb = round(vm.available / (1024 ** 3), 2)
+        ram_pct = round(float(vm.percent), 1)
     except Exception:
         ram_used_gb = None
         ram_total_gb = None
+        ram_avail_gb = None
+        ram_pct = None
+
+    try:
+        cpu_pct = round(float(psutil.cpu_percent(interval=None)), 1)
+    except Exception:
+        cpu_pct = None
+
+    kernel = _read_kernel_memory()
+
+    disk_read_mbs: float | None = None
+    disk_write_mbs: float | None = None
+    disk_read_iops: int | None = None
+    disk_write_iops: int | None = None
+    try:
+        dio = psutil.disk_io_counters(perdisk=False)
+        now = time.perf_counter()
+        if dio is not None and disk_prev is not None:
+            dt = now - disk_prev.get("ts", now)
+            if dt > 0.0005:
+                dr = max(0, dio.read_bytes - disk_prev["read_bytes"])
+                dw = max(0, dio.write_bytes - disk_prev["write_bytes"])
+                rc = max(0, dio.read_count - disk_prev["read_count"])
+                wc = max(0, dio.write_count - disk_prev["write_count"])
+                disk_read_mbs = round((dr / (1024 * 1024)) / dt, 2)
+                disk_write_mbs = round((dw / (1024 * 1024)) / dt, 2)
+                disk_read_iops = round(rc / dt)
+                disk_write_iops = round(wc / dt)
+                disk_prev.update({
+                    "ts": now,
+                    "read_bytes": dio.read_bytes,
+                    "write_bytes": dio.write_bytes,
+                    "read_count": dio.read_count,
+                    "write_count": dio.write_count,
+                })
+    except Exception:
+        pass
+
+    sample_us = round((time.perf_counter() - t0) * 1_000_000)
+    sc = slow_cache or {}
 
     return {
         **gpu,
+        "pcie_tx_mbs": sc.get("pcie_tx_mbs"),
+        "pcie_rx_mbs": sc.get("pcie_rx_mbs"),
         "ram_used_gb": ram_used_gb,
         "ram_total_gb": ram_total_gb,
+        "ram_avail_gb": ram_avail_gb,
+        "ram_pct": ram_pct,
+        "cpu_pct": cpu_pct,
+        **kernel,
+        "disk_read_mbs": disk_read_mbs,
+        "disk_write_mbs": disk_write_mbs,
+        "disk_read_iops": disk_read_iops,
+        "disk_write_iops": disk_write_iops,
+        "drives": sc.get("drives", []),
+        "sample_us": sample_us,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Dual-tier background sampler (100 Hz capable hot path + isolated slow path)
+# ---------------------------------------------------------------------------
+
+class HardwareSampler:
+    """Samples NVML + Win32 kernel + disk I/O off the asyncio event loop.
+
+    Slow NVML PCIe throughput (~26 ms hardware sampling window) and drive free-space
+    checks run on an isolated thread so they never throttle the 10-100 Hz hot loop.
+    """
+
+    def __init__(self, ring_size: int = 240) -> None:
+        self._stop = threading.Event()
+        self._hot_thread: threading.Thread | None = None
+        self._slow_thread: threading.Thread | None = None
+        self._started = False
+        self._mode: str = "auto"  # "auto" | "1" | "10" | "50" | "100"
+        self._target_hz: int = 10
+        self._effective_hz: float = 0.0
+        self._seq: int = 0
+        self._disk_prev: dict[str, Any] = {"ts": 0.0, "read_bytes": 0, "write_bytes": 0, "read_count": 0, "write_count": 0}
+        self._slow_cache: dict[str, Any] = {"pcie_tx_mbs": None, "pcie_rx_mbs": None, "drives": []}
+        self._snapshot: dict[str, Any] = {}
+        self._snapshot_json: str = "{}"
+        self._ring: collections.deque[dict[str, Any]] = collections.deque(maxlen=ring_size)
+        self._on_sample: Any = None
+
+    def start(self, on_sample: Any = None) -> None:
+        if self._started:
+            return
+        self._on_sample = on_sample
+        self._stop.clear()
+        try:
+            psutil.cpu_percent(interval=None)
+            dio = psutil.disk_io_counters(perdisk=False)
+            if dio is not None:
+                self._disk_prev = {
+                    "ts": time.perf_counter(),
+                    "read_bytes": dio.read_bytes,
+                    "write_bytes": dio.write_bytes,
+                    "read_count": dio.read_count,
+                    "write_count": dio.write_count,
+                }
+        except Exception:
+            pass
+        self._slow_cache["drives"] = _read_disk_space()
+        snap = get_hardware_metrics(disk_prev=self._disk_prev, slow_cache=self._slow_cache)
+        self._commit_snapshot(snap)
+        self._started = True
+
+        self._hot_thread = threading.Thread(target=self._run_hot, name="leanllm-hw-hot", daemon=True)
+        self._slow_thread = threading.Thread(target=self._run_slow, name="leanllm-hw-slow", daemon=True)
+        self._hot_thread.start()
+        self._slow_thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._hot_thread is not None:
+            self._hot_thread.join(timeout=1.0)
+        if self._slow_thread is not None:
+            self._slow_thread.join(timeout=1.0)
+        self._started = False
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        clean = str(mode).strip().lower()
+        if clean == "auto":
+            self._mode = "auto"
+        else:
+            try:
+                hz = int(clean)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid sync mode '{mode}'. Use auto, 1, 10, 50, or 100.") from exc
+            if hz not in ALLOWED_SYNC_HZ:
+                raise HTTPException(status_code=400, detail=f"Unsupported Hz '{hz}'. Use 1, 10, 50, 100, or auto.")
+            self._mode = str(hz)
+            self._target_hz = hz
+        return self.sync_info()
+
+    def sync_info(self) -> dict[str, Any]:
+        return {
+            "mode": self._mode,
+            "target_hz": self._target_hz,
+            "effective_hz": round(self._effective_hz, 1),
+            "sample_us": self._snapshot.get("sample_us"),
+            "seq": self._seq,
+        }
+
+    def latest(self) -> dict[str, Any]:
+        if not self._snapshot:
+            snap = get_hardware_metrics(slow_cache=self._slow_cache)
+            self._commit_snapshot(snap)
+        return self._snapshot
+
+    def latest_json(self) -> str:
+        if not self._snapshot:
+            self.latest()
+        return self._snapshot_json
+
+    def history(self, limit: int = 120) -> list[dict[str, Any]]:
+        items = list(self._ring)
+        return items[-limit:]
+
+    def _compute_target_hz(self) -> int:
+        if self._mode != "auto":
+            return int(self._mode)
+        if STATE.active_turns > 0:
+            return 100
+        if STATE.has_ws_clients():
+            return 10
+        return 2
+
+    def _commit_snapshot(self, snap: dict[str, Any]) -> None:
+        self._seq += 1
+        snap["seq"] = self._seq
+        snap["target_hz"] = self._target_hz
+        snap["effective_hz"] = round(self._effective_hz, 1)
+        snap["sync_mode"] = self._mode
+        snap["active_turns"] = STATE.active_turns
+        snap["active_engine"] = STATE.active_engine
+        self._snapshot = snap
+        self._snapshot_json = json.dumps({"type": "hw", "data": snap}, separators=(",", ":"))
+        self._ring.append({
+            "seq": self._seq,
+            "vram_used_mb": snap.get("vram_used_mb"),
+            "gpu_util_pct": snap.get("gpu_util_pct"),
+            "cpu_pct": snap.get("cpu_pct"),
+            "disk_read_mbs": snap.get("disk_read_mbs"),
+            "disk_write_mbs": snap.get("disk_write_mbs"),
+        })
+
+    def _run_slow(self) -> None:
+        last_drive_ts = 0.0
+        while not self._stop.is_set():
+            now = time.perf_counter()
+            tx, rx = _read_pcie_throughput()
+            drives = self._slow_cache.get("drives", [])
+            if (now - last_drive_ts) >= 2.0:
+                drives = _read_disk_space()
+                last_drive_ts = now
+            self._slow_cache = {
+                "pcie_tx_mbs": tx,
+                "pcie_rx_mbs": rx,
+                "drives": drives,
+            }
+            self._stop.wait(0.22)
+
+    def _run_hot(self) -> None:
+        win_start = time.perf_counter()
+        win_ticks = 0
+        next_tick = time.perf_counter()
+        while not self._stop.is_set():
+            hz = self._compute_target_hz()
+            self._target_hz = hz
+            interval = 1.0 / hz
+            snap = get_hardware_metrics(disk_prev=self._disk_prev, slow_cache=self._slow_cache)
+            win_ticks += 1
+            now = time.perf_counter()
+            elapsed = now - win_start
+            if elapsed >= 0.5:
+                self._effective_hz = win_ticks / elapsed
+                win_start = now
+                win_ticks = 0
+            self._commit_snapshot(snap)
+            if self._on_sample is not None and STATE.has_ws_clients():
+                self._on_sample(self._snapshot_json)
+            next_tick += interval
+            sleep_for = next_tick - time.perf_counter()
+            if sleep_for > 0:
+                self._stop.wait(sleep_for)
+            else:
+                next_tick = time.perf_counter()
+
+
+# ---------------------------------------------------------------------------
+# Shared Bridge State & Pooled HTTP Client
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BridgeState:
+    active_engine: str = os.environ.get("LEANLLM_DEFAULT_ENGINE", "llama_cpp")
+    csv_path: Path = field(
+        default_factory=lambda: Path(os.environ.get("LEANLLM_RESULTS_CSV", str(DEFAULT_CSV_PATH)))
+    )
+    engine_urls: dict[str, str] = field(default_factory=lambda: dict(ENGINE_URLS))
+    subscribers: list[asyncio.Queue[dict[str, Any]]] = field(default_factory=list)
+    ws_clients: set[WebSocket] = field(default_factory=set)
+    last_turn: dict[str, Any] | None = None
+    last_engine_metrics: dict[str, Any] | None = None
+    active_turns: int = 0
+    loop: asyncio.AbstractEventLoop | None = None
+    http_client: httpx.AsyncClient | None = None
+    _sub_lock: threading.Lock = field(default_factory=threading.Lock)
+    _ws_lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def normalize_engine(self, engine: str | None) -> str:
+        if not engine:
+            return self.active_engine if self.active_engine in self.engine_urls else "llama_cpp"
+        key = engine.strip().lower().replace("-", "_").replace(".", "_")
+        if key in ("llama", "llama_cpp", "llamacpp"):
+            return "llama_cpp"
+        if key in ("strata", "strata_ple"):
+            return "strata"
+        raise HTTPException(status_code=400, detail=f"Unsupported engine '{engine}'. Expected llama_cpp or strata.")
+
+    def has_subscribers(self) -> bool:
+        return bool(self.subscribers or self.ws_clients)
+
+    def has_ws_clients(self) -> bool:
+        return bool(self.ws_clients)
+
+    def add_subscriber(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        with self._sub_lock:
+            self.subscribers.append(q)
+        return q
+
+    def remove_subscriber(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        with self._sub_lock:
+            if q in self.subscribers:
+                self.subscribers.remove(q)
+
+    def add_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self.ws_clients.add(ws)
+
+    def remove_ws(self, ws: WebSocket) -> None:
+        with self._ws_lock:
+            self.ws_clients.discard(ws)
+
+    def broadcast_raw_threadsafe(self, text: str) -> None:
+        loop = self.loop
+        if loop is None or not self.ws_clients:
+            return
+        try:
+            loop.call_soon_threadsafe(asyncio.create_task, self._broadcast_ws_text(text))
+        except RuntimeError:
+            pass
+
+    async def _broadcast_ws_text(self, text: str) -> None:
+        with self._ws_lock:
+            clients = list(self.ws_clients)
+        if not clients:
+            return
+        dead: list[WebSocket] = []
+        for ws in clients:
+            try:
+                await ws.send_text(text)
+            except Exception:
+                dead.append(ws)
+        if dead:
+            with self._ws_lock:
+                for ws in dead:
+                    self.ws_clients.discard(ws)
+
+    def publish_event(self, event: dict[str, Any]) -> None:
+        if event.get("type") in ("turn_done", "turn_error"):
+            self.last_turn = event
+        with self._sub_lock:
+            subs = list(self.subscribers)
+        for q in subs:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+        if self.ws_clients and self.loop is not None:
+            text = json.dumps(event, separators=(",", ":"))
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self.loop:
+                self.loop.create_task(self._broadcast_ws_text(text))
+            else:
+                self.broadcast_raw_threadsafe(text)
+
+    def get_http_client(self) -> httpx.AsyncClient:
+        if self.http_client is None or self.http_client.is_closed:
+            self.http_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(300.0, connect=2.0),
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60.0),
+            )
+        return self.http_client
+
+
+STATE = BridgeState()
+SAMPLER = HardwareSampler()
+
+
+async def _engine_poll_loop() -> None:
+    """Keep cached engine metrics warm using the pooled keep-alive client."""
+    while True:
+        try:
+            eng = STATE.normalize_engine(STATE.active_engine)
+            data = await _fetch_engine_metrics(eng)
+            changed = data != STATE.last_engine_metrics
+            STATE.last_engine_metrics = data
+            if changed and STATE.ws_clients:
+                await STATE._broadcast_ws_text(json.dumps({"type": "engine", "data": data}, separators=(",", ":")))
+            delay = 0.25 if data.get("status") == "online" else 1.5
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            delay = 1.5
+        await asyncio.sleep(delay)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    STATE.loop = asyncio.get_running_loop()
+    STATE.http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(300.0, connect=2.0),
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=60.0),
+    )
+    SAMPLER.start(on_sample=STATE.broadcast_raw_threadsafe)
+    poll_task = asyncio.create_task(_engine_poll_loop())
+    try:
+        yield
+    finally:
+        poll_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await poll_task
+        SAMPLER.stop()
+        if STATE.http_client is not None:
+            await STATE.http_client.aclose()
+            STATE.http_client = None
+        STATE.loop = None
+
+
+app = FastAPI(title="LeanLLM-6GB Telemetry Bridge", version="2.0.0", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +783,6 @@ def get_hardware_metrics() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def parse_prometheus_metrics(text: str) -> dict[str, Any]:
-    """Parse llama-server Prometheus /metrics text into normalized fields."""
     raw: dict[str, float] = {}
     for line in text.splitlines():
         stripped = line.strip()
@@ -288,7 +836,6 @@ def _opt_float(obj: dict[str, Any], *keys: str) -> float | None:
 
 
 def parse_strata_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
-    """Normalize Strata /v1/telemetry JSON (flat or nested timings/telemetry)."""
     nested: dict[str, Any] = {}
     for key in ("telemetry", "timings", "metrics"):
         candidate = payload.get(key)
@@ -319,12 +866,26 @@ def parse_strata_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _fetch_engine_metrics(eng: str) -> dict[str, Any]:
+    base_url = STATE.engine_urls[eng]
+    endpoint = f"{base_url}/metrics" if eng == "llama_cpp" else f"{base_url}/v1/telemetry"
+    client = STATE.get_http_client()
+    try:
+        resp = await client.get(endpoint, timeout=httpx.Timeout(1.5, connect=0.35))
+        if resp.status_code != 200:
+            return {"status": "offline", "engine": eng, "url": base_url, "http_status": resp.status_code}
+        parsed = parse_prometheus_metrics(resp.text) if eng == "llama_cpp" else parse_strata_telemetry(resp.json())
+        parsed["url"] = base_url
+        return parsed
+    except Exception:
+        return {"status": "offline", "engine": eng, "url": base_url}
+
+
 # ---------------------------------------------------------------------------
 # CSV logging & recent runs reader
 # ---------------------------------------------------------------------------
 
 def append_benchmark_row(row: dict[str, Any], csv_path: Path | None = None) -> None:
-    """Append one verified benchmark row to benchmarks/results.csv safely."""
     if os.environ.get("LEANLLM_DISABLE_CSV_LOG") == "1":
         return
     target = csv_path or STATE.csv_path
@@ -395,9 +956,7 @@ def _prompt_preview(body: dict[str, Any]) -> str:
         if isinstance(msg, dict) and msg.get("role") == "user":
             content = msg.get("content", "")
             if isinstance(content, list):
-                text = " ".join(
-                    str(part.get("text", "")) for part in content if isinstance(part, dict)
-                )
+                text = " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
             else:
                 text = str(content)
             return text.strip().replace("\r\n", " ").replace("\n", " ")[:240]
@@ -450,23 +1009,81 @@ def _compute_metrics(
 
 
 def _count_text_tool_calls(text: str) -> int:
-    return len(re.findall(r"<tool_call>|<function=", text))
+    return len(_TEXT_TOOL_RE.findall(text))
 
 
 # ---------------------------------------------------------------------------
-# Routes
+# Static dashboard routes (minimalist bento default + legacy /cockpit)
 # ---------------------------------------------------------------------------
 
 @app.get("/")
 async def serve_dashboard() -> FileResponse:
-    if not STATIC_INDEX.exists():
-        raise HTTPException(status_code=404, detail="server/static/index.html not found")
-    return FileResponse(STATIC_INDEX, media_type="text/html; charset=utf-8")
+    if BENTO_INDEX.exists():
+        return FileResponse(BENTO_INDEX, media_type="text/html; charset=utf-8")
+    if LEGACY_COCKPIT.exists():
+        return FileResponse(LEGACY_COCKPIT, media_type="text/html; charset=utf-8")
+    raise HTTPException(status_code=404, detail="Dashboard HTML not found")
 
+
+@app.get("/styles.css")
+async def serve_styles() -> FileResponse:
+    if not BENTO_STYLES.exists():
+        raise HTTPException(status_code=404, detail="styles.css not found")
+    return FileResponse(BENTO_STYLES, media_type="text/css; charset=utf-8")
+
+
+@app.get("/app.js")
+async def serve_app_js() -> FileResponse:
+    if not BENTO_APP.exists():
+        raise HTTPException(status_code=404, detail="app.js not found")
+    return FileResponse(BENTO_APP, media_type="application/javascript; charset=utf-8")
+
+
+@app.get("/assets/fonts/{filename}")
+async def serve_font(filename: str) -> FileResponse:
+    candidate = (BENTO_FONTS_DIR / filename).resolve()
+    if candidate.parent != BENTO_FONTS_DIR or not candidate.is_file() or candidate.suffix != ".woff2":
+        raise HTTPException(status_code=404, detail="Font not found")
+    return FileResponse(
+        candidate,
+        media_type="font/woff2",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+@app.get("/cockpit")
+async def serve_legacy_cockpit() -> FileResponse:
+    if not LEGACY_COCKPIT.exists():
+        raise HTTPException(status_code=404, detail="server/static/index.html not found")
+    return FileResponse(LEGACY_COCKPIT, media_type="text/html; charset=utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Hardware, Sync Rate, Engine, History & Realtime WebSocket / SSE
+# ---------------------------------------------------------------------------
 
 @app.get("/api/hardware")
 async def api_hardware() -> dict[str, Any]:
-    return await asyncio.to_thread(get_hardware_metrics)
+    return SAMPLER.latest()
+
+
+@app.get("/api/hardware/history")
+async def api_hardware_history(limit: int = Query(default=120, ge=1, le=240)) -> dict[str, Any]:
+    return {"samples": SAMPLER.history(limit), "sync": SAMPLER.sync_info()}
+
+
+@app.get("/api/sync_rate")
+async def get_sync_rate() -> dict[str, Any]:
+    return SAMPLER.sync_info()
+
+
+@app.post("/api/sync_rate")
+async def set_sync_rate(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    mode = body.get("mode", body.get("hz", "auto"))
+    info = SAMPLER.set_mode(str(mode))
+    STATE.publish_event({"type": "sync_rate", "data": info})
+    return info
 
 
 @app.get("/api/active_engine")
@@ -494,27 +1111,61 @@ async def set_active_engine(request: Request) -> dict[str, Any]:
 @app.get("/api/engine/metrics")
 async def api_engine_metrics(engine: str | None = Query(default=None)) -> dict[str, Any]:
     eng = STATE.normalize_engine(engine)
-    base_url = STATE.engine_urls[eng]
-    endpoint = f"{base_url}/metrics" if eng == "llama_cpp" else f"{base_url}/v1/telemetry"
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.6)) as client:
-            resp = await client.get(endpoint)
-        if resp.status_code != 200:
-            return {"status": "offline", "engine": eng, "url": base_url, "http_status": resp.status_code}
-        if eng == "llama_cpp":
-            parsed = parse_prometheus_metrics(resp.text)
-        else:
-            parsed = parse_strata_telemetry(resp.json())
-        parsed["url"] = base_url
-        return parsed
-    except Exception:
-        return {"status": "offline", "engine": eng, "url": base_url}
+    return await _fetch_engine_metrics(eng)
 
 
 @app.get("/api/recent_runs")
 async def api_recent_runs(limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
     runs = await asyncio.to_thread(read_recent_runs, limit, STATE.csv_path)
     return {"runs": runs, "last_turn": STATE.last_turn}
+
+
+@app.websocket("/ws/telemetry")
+async def ws_telemetry(ws: WebSocket) -> None:
+    await ws.accept()
+    STATE.add_ws(ws)
+    try:
+        init_msg = {
+            "type": "init",
+            "hw": SAMPLER.latest(),
+            "engine": STATE.last_engine_metrics or {"status": "offline", "engine": STATE.active_engine},
+            "sync": SAMPLER.sync_info(),
+            "last_turn": STATE.last_turn,
+        }
+        await ws.send_text(json.dumps(init_msg, separators=(",", ":")))
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            cmd = msg.get("cmd")
+            if cmd == "ping":
+                await ws.send_text(json.dumps({
+                    "type": "pong",
+                    "t": msg.get("t"),
+                    "srv_us": SAMPLER.latest().get("sample_us"),
+                    "hz": SAMPLER.sync_info().get("effective_hz"),
+                }, separators=(",", ":")))
+            elif cmd == "set_hz":
+                try:
+                    info = SAMPLER.set_mode(str(msg.get("mode", msg.get("hz", "auto"))))
+                    STATE.publish_event({"type": "sync_rate", "data": info})
+                except HTTPException:
+                    pass
+            elif cmd == "set_engine":
+                try:
+                    eng = STATE.normalize_engine(msg.get("engine"))
+                    STATE.active_engine = eng
+                    STATE.publish_event({"type": "engine_switched", "engine": eng})
+                except HTTPException:
+                    pass
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        STATE.remove_ws(ws)
 
 
 @app.get("/api/events")
@@ -529,13 +1180,13 @@ async def api_events(request: Request) -> StreamingResponse:
                 "last_turn": STATE.last_turn,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
-            yield f"data: {json.dumps(init_payload)}\n\n"
+            yield f"data: {json.dumps(init_payload, separators=(',', ':'))}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=15.0)
-                    yield f"data: {json.dumps(event)}\n\n"
+                    yield f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         finally:
@@ -552,12 +1203,16 @@ async def api_events(request: Request) -> StreamingResponse:
     )
 
 
+# ---------------------------------------------------------------------------
+# Pooled OpenAI-compatible pass-through proxy for qagent
+# ---------------------------------------------------------------------------
+
 async def _proxy_get(path: str, engine: str | None = None) -> JSONResponse:
     eng = STATE.normalize_engine(engine)
     base_url = STATE.engine_urls[eng]
+    client = STATE.get_http_client()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=0.8)) as client:
-            resp = await client.get(f"{base_url}{path}")
+        resp = await client.get(f"{base_url}{path}", timeout=httpx.Timeout(3.0, connect=0.5))
         content_type = resp.headers.get("content-type", "")
         if "application/json" in content_type:
             return JSONResponse(status_code=resp.status_code, content=resp.json())
@@ -611,24 +1266,34 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
     if auth:
         forward_headers["authorization"] = auth
 
-    STATE.publish_event({
-        "type": "turn_start",
-        "turn_id": turn_id,
-        "engine": eng,
-        "model": model_name,
-        "stream": is_stream,
-        "prompt": prompt_text,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    })
+    STATE.active_turns += 1
+    if STATE.has_subscribers():
+        STATE.publish_event({
+            "type": "turn_start",
+            "turn_id": turn_id,
+            "engine": eng,
+            "model": model_name,
+            "stream": is_stream,
+            "prompt": prompt_text,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+    client = STATE.get_http_client()
 
     if not is_stream:
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=5.0)) as client:
-                resp = await client.post(target_url, content=raw_body, headers=forward_headers)
+            resp = await client.post(
+                target_url,
+                content=raw_body,
+                headers=forward_headers,
+                timeout=httpx.Timeout(300.0, connect=3.0),
+            )
         except Exception as exc:
             err_msg = f"Engine '{eng}' at {base_url} is offline: {exc}"
             STATE.publish_event({"type": "turn_error", "turn_id": turn_id, "engine": eng, "error": err_msg})
             return JSONResponse(status_code=503, content={"error": {"message": err_msg, "type": "engine_offline"}})
+        finally:
+            STATE.active_turns = max(0, STATE.active_turns - 1)
 
         t_end = time.perf_counter()
         if resp.status_code >= 400:
@@ -658,9 +1323,8 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
             completion_tokens=completion_tokens,
             timings=timings,
         )
-        hw = await asyncio.to_thread(get_hardware_metrics)
+        hw = SAMPLER.latest()
         ts = datetime.now(timezone.utc).isoformat()
-
         row = {
             "timestamp": ts,
             "engine": ENGINE_LABELS.get(eng, eng),
@@ -676,34 +1340,30 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "tool_calls": tool_call_count,
-            "vram_used_mb": hw["vram_used_mb"],
-            "vram_total_mb": hw["vram_total_mb"],
-            "gpu_util_pct": hw["gpu_util_pct"],
-            "gpu_temp_c": hw["gpu_temp_c"],
-            "ram_used_gb": hw["ram_used_gb"],
+            "vram_used_mb": hw.get("vram_used_mb"),
+            "vram_total_mb": hw.get("vram_total_mb"),
+            "gpu_util_pct": hw.get("gpu_util_pct"),
+            "gpu_temp_c": hw.get("gpu_temp_c"),
+            "ram_used_gb": hw.get("ram_used_gb"),
             "source": "proxy",
         }
         await asyncio.to_thread(append_benchmark_row, row)
 
-        if content:
-            STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "text": content[:2000]})
-        if tool_call_count:
-            names = [
-                str(tc.get("function", {}).get("name", ""))
-                for tc in tool_calls_list
-                if isinstance(tc, dict)
-            ]
-            STATE.publish_event({"type": "turn_tool_call", "turn_id": turn_id, "count": tool_call_count, "names": names})
+        if STATE.has_subscribers():
+            if content:
+                STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "kind": "text", "text": content[:2000]})
+            if tool_call_count:
+                names = [str(tc.get("function", {}).get("name", "")) for tc in tool_calls_list if isinstance(tc, dict)]
+                STATE.publish_event({"type": "turn_tool_call", "turn_id": turn_id, "count": tool_call_count, "names": names})
         STATE.publish_event({"type": "turn_done", "turn_id": turn_id, **row})
         return JSONResponse(status_code=resp.status_code, content=data)
 
-    # Streaming SSE pass-through
-    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=5.0))
+    # Streaming SSE pass-through (pooled client, zero per-chunk blocking, byte scan)
     req = client.build_request("POST", target_url, content=raw_body, headers=forward_headers)
     try:
         upstream = await client.send(req, stream=True)
     except Exception as exc:
-        await client.aclose()
+        STATE.active_turns = max(0, STATE.active_turns - 1)
         err_msg = f"Engine '{eng}' at {base_url} is offline: {exc}"
         STATE.publish_event({"type": "turn_error", "turn_id": turn_id, "engine": eng, "error": err_msg})
         return JSONResponse(status_code=503, content={"error": {"message": err_msg, "type": "engine_offline"}})
@@ -711,7 +1371,7 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
     if upstream.status_code >= 400:
         err_bytes = await upstream.aread()
         await upstream.aclose()
-        await client.aclose()
+        STATE.active_turns = max(0, STATE.active_turns - 1)
         err_text = err_bytes.decode("utf-8", errors="replace")[:500]
         STATE.publish_event({"type": "turn_error", "turn_id": turn_id, "engine": eng, "error": f"HTTP {upstream.status_code}: {err_text}"})
         try:
@@ -721,29 +1381,33 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
 
     async def sse_passthrough() -> AsyncIterator[bytes]:
         t_first: float | None = None
-        sse_buf = ""
+        sse_buf = bytearray()
         chunk_count = 0
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
         timings: dict[str, Any] = {}
         tool_indices: set[int] = set()
         tool_names: list[str] = []
-        content_acc = ""
+        content_has_text_tc = False
+        tc_tail = ""
 
         try:
             async for chunk in upstream.aiter_bytes():
                 yield chunk
-                sse_buf += chunk.decode("utf-8", errors="replace")
-                while "\n" in sse_buf:
-                    line, sse_buf = sse_buf.split("\n", 1)
-                    line = line.strip()
-                    if not line.startswith("data:"):
+                sse_buf.extend(chunk)
+                while True:
+                    nl = sse_buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    line = bytes(sse_buf[:nl]).strip()
+                    del sse_buf[: nl + 1]
+                    if not line.startswith(b"data:"):
                         continue
-                    data_str = line[5:].strip()
-                    if not data_str or data_str == "[DONE]":
+                    data_bytes = line[5:].strip()
+                    if not data_bytes or data_bytes == b"[DONE]":
                         continue
                     try:
-                        evt = json.loads(data_str)
+                        evt = json.loads(data_bytes)
                     except json.JSONDecodeError:
                         continue
                     if isinstance(evt.get("usage"), dict):
@@ -754,22 +1418,28 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                             completion_tokens = int(u["completion_tokens"])
                     if isinstance(evt.get("timings"), dict):
                         timings = evt["timings"]
-                    for ch in evt.get("choices") or []:
+                    has_subs = STATE.has_subscribers()
+                    for ch in evt.get("choices") or ():
                         if not isinstance(ch, dict):
                             continue
                         delta = ch.get("delta") or {}
                         txt = delta.get("content") or ""
                         reasoning = delta.get("reasoning_content") or ""
-                        tcs = delta.get("tool_calls") or []
+                        tcs = delta.get("tool_calls") or ()
                         if (txt or reasoning or tcs) and t_first is None:
                             t_first = time.perf_counter()
                         if txt:
                             chunk_count += 1
-                            content_acc += txt
-                            STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "kind": "text", "text": txt})
+                            if not content_has_text_tc:
+                                tc_tail = (tc_tail + txt)[-24:]
+                                if "<tool_call>" in tc_tail or "<function=" in tc_tail:
+                                    content_has_text_tc = True
+                            if has_subs:
+                                STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "kind": "text", "text": txt})
                         elif reasoning:
                             chunk_count += 1
-                            STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "kind": "think", "text": reasoning})
+                            if has_subs:
+                                STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "kind": "think", "text": reasoning})
                         for tc in tcs:
                             if not isinstance(tc, dict):
                                 continue
@@ -778,18 +1448,19 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                             fn_name = (tc.get("function") or {}).get("name")
                             if fn_name and fn_name not in tool_names:
                                 tool_names.append(str(fn_name))
-                                STATE.publish_event({
-                                    "type": "turn_tool_call",
-                                    "turn_id": turn_id,
-                                    "count": len(tool_indices),
-                                    "names": list(tool_names),
-                                })
+                                if has_subs:
+                                    STATE.publish_event({
+                                        "type": "turn_tool_call",
+                                        "turn_id": turn_id,
+                                        "count": len(tool_indices),
+                                        "names": list(tool_names),
+                                    })
         finally:
             t_end = time.perf_counter()
+            STATE.active_turns = max(0, STATE.active_turns - 1)
             await upstream.aclose()
-            await client.aclose()
             eff_completion = completion_tokens if completion_tokens is not None else (chunk_count or None)
-            tool_call_count = len(tool_indices) or _count_text_tool_calls(content_acc)
+            tool_call_count = len(tool_indices) or (1 if content_has_text_tc else 0)
             metrics = _compute_metrics(
                 t0=t0,
                 t_first=t_first,
@@ -798,7 +1469,7 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                 completion_tokens=eff_completion,
                 timings=timings,
             )
-            hw = await asyncio.to_thread(get_hardware_metrics)
+            hw = SAMPLER.latest()
             ts = datetime.now(timezone.utc).isoformat()
             row = {
                 "timestamp": ts,
@@ -815,11 +1486,11 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": eff_completion,
                 "tool_calls": tool_call_count,
-                "vram_used_mb": hw["vram_used_mb"],
-                "vram_total_mb": hw["vram_total_mb"],
-                "gpu_util_pct": hw["gpu_util_pct"],
-                "gpu_temp_c": hw["gpu_temp_c"],
-                "ram_used_gb": hw["ram_used_gb"],
+                "vram_used_mb": hw.get("vram_used_mb"),
+                "vram_total_mb": hw.get("vram_total_mb"),
+                "gpu_util_pct": hw.get("gpu_util_pct"),
+                "gpu_temp_c": hw.get("gpu_temp_c"),
+                "ram_used_gb": hw.get("ram_used_gb"),
                 "source": "proxy",
             }
             await asyncio.to_thread(append_benchmark_row, row)
@@ -837,9 +1508,22 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
     )
 
 
+def _create_nodelay_socket(host: str, port: int) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.bind((host, port))
+    sock.listen(128)
+    sock.setblocking(False)
+    return sock
+
+
 if __name__ == "__main__":
     import uvicorn
 
     host = os.environ.get("LEANLLM_BRIDGE_HOST", "127.0.0.1")
     port = int(os.environ.get("LEANLLM_BRIDGE_PORT", "8787"))
-    uvicorn.run("server.telemetry_bridge:app", host=host, port=port, reload=False)
+    sock = _create_nodelay_socket(host, port)
+    config = uvicorn.Config("server.telemetry_bridge:app", host=host, port=port, reload=False, ws="auto", access_log=False)
+    server = uvicorn.Server(config)
+    server.run(sockets=[sock])

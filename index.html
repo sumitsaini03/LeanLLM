@@ -1,0 +1,860 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Minimalist bento dashboard for LeanLLM-6GB: VRAM headroom calculation, quantization and KV-cache tuning, launch command generation, and local benchmark imports.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Crect x='1.5' y='1.5' width='7' height='17' rx='1.5' stroke='%230b6b5c' stroke-width='1.8'/%3E%3Crect x='11.5' y='1.5' width='7' height='7' rx='1.5' fill='%230b6b5c'/%3E%3Crect x='11.5' y='11.5' width='7' height='7' rx='1.5' stroke='%230b6b5c' stroke-width='1.8'/%3E%3C/svg%3E">
+  <script>
+    try {
+      var s = localStorage.getItem('leanllm-color-scheme');
+      if (s === 'light' || s === 'dark') {
+        document.querySelector('meta[name="color-scheme"]').content = s;
+      }
+    } catch (e) {}
+  </script>
+  <title>LeanLLM-6GB: Local Model Memory &amp; Benchmark Dashboard</title>
+  <link rel="preload" href="assets/fonts/schibsted-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to dashboard</a>
+
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="7" height="17" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
+          <rect x="11.5" y="1.5" width="7" height="7" rx="1.5" fill="currentColor"/>
+          <rect x="11.5" y="11.5" width="7" height="7" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
+        </svg>
+        <span class="brand-name">LeanLLM-6GB</span>
+        <span id="live-link-pill" class="live-pill is-offline" title="WebSocket telemetry bridge status">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="live-link-text" class="mono tabular">Standalone</span>
+        </span>
+      </div>
+
+      <div class="header-controls">
+        <div class="model-picker">
+          <label class="visually-hidden" for="model-select">Active model profile</label>
+          <div class="select-wrap">
+            <select id="model-select" name="model-select" class="native-select"></select>
+            <svg class="select-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.2 6.2L8 10l3.8-3.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <button type="button" id="btn-delete-model" class="btn btn-icon btn-danger-quiet" hidden aria-label="Delete active custom model">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3 4.5h10M6.2 4.5V3h3.6v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" id="btn-open-model-dialog" class="btn btn-quiet" aria-haspopup="dialog">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+            </svg>
+            <span>Add model</span>
+          </button>
+        </div>
+
+        <fieldset class="segmented-control header-engine" id="engine-switch">
+          <legend class="visually-hidden">Inference engine</legend>
+          <label class="seg-option">
+            <input type="radio" name="engine" value="llama_cpp" checked>
+            <span>llama.cpp</span>
+          </label>
+          <label class="seg-option">
+            <input type="radio" name="engine" value="strata">
+            <span>Strata PLE</span>
+          </label>
+        </fieldset>
+
+        <div class="header-actions">
+          <button type="button" id="btn-theme-toggle" class="btn btn-icon">
+            <svg class="icon-to-dark" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M16.5 11.7A6.5 6.5 0 0 1 8.3 3.5a6.5 6.5 0 1 0 8.2 8.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+            </svg>
+            <svg class="icon-to-light" width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span class="visually-hidden theme-label-dark">Switch to dark theme</span>
+            <span class="visually-hidden theme-label-light">Switch to light theme</span>
+          </button>
+
+          <button type="button" id="btn-open-import" class="btn btn-primary" aria-haspopup="dialog">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 10.5V2.5M4.5 6L8 2.5 11.5 6M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Import run</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="bento-shell">
+    <div class="bento-grid">
+
+      <!-- HERO BENTO TILE (8 cols): Live VRAM Budget & Estimates -->
+      <section class="bento-card span-8 hero-card" aria-labelledby="vram-heading">
+        <div class="card-head">
+          <div>
+            <h1 id="vram-heading" class="hero-heading">VRAM Budget</h1>
+            <p class="card-meta" id="hero-model-meta">AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF &middot; Sample profile &middot; RTX 3050 6 GB baseline</p>
+          </div>
+          <div class="hero-head-right">
+            <fieldset class="segmented-control envelope-control" aria-label="Target VRAM envelope">
+              <legend class="visually-hidden">Target VRAM envelope</legend>
+              <label class="seg-option">
+                <input type="radio" name="vram-cap" value="4096">
+                <span class="mono">4 GB</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="vram-cap" value="6144" checked>
+                <span class="mono">6 GB</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="vram-cap" value="8192">
+                <span class="mono">8 GB</span>
+              </label>
+            </fieldset>
+            <span id="vram-status-pill" class="status-pill status-safe">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.5 8.5l3 3 6-6.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span id="vram-status-text">Safe headroom</span>
+            </span>
+          </div>
+        </div>
+
+        <div class="hero-readout-row">
+          <div class="hero-primary-figure">
+            <span id="hero-free-value" class="hero-figure">1,447</span>
+            <span id="hero-free-unit" class="hero-unit">MiB free</span>
+          </div>
+          <div class="hero-fraction mono tabular">
+            <span id="hero-used-value">4,697</span>
+            <span class="muted"> / </span>
+            <span id="hero-total-value">6,144 MiB</span>
+            <span class="data-tag" id="hero-estimate-tag">Estimate</span>
+          </div>
+        </div>
+
+        <!-- Signature Move: live segmented memory track driven by CSS custom properties -->
+        <div class="memory-track-wrap">
+          <div class="memory-track" role="img" id="memory-track" aria-label="Estimated VRAM allocation across weights, KV cache, compute buffer, and OS reserve">
+            <span class="mem-seg seg-weights" title="GPU weights and engine overhead"></span>
+            <span class="mem-seg seg-kv" title="KV cache footprint"></span>
+            <span class="mem-seg seg-compute" title="Compute buffer"></span>
+            <span class="mem-seg seg-os" title="OS and display reserve"></span>
+            <span class="mem-seg seg-overflow" id="seg-overflow" title="VRAM exceeding envelope" hidden></span>
+            <span class="cap-tick" id="cap-tick" aria-hidden="true" hidden></span>
+            <span class="safe-tick" id="safe-tick" aria-hidden="true"></span>
+          </div>
+          <div class="baseline-axis mono tabular" aria-hidden="true">
+            <span class="axis-start">0</span>
+            <span class="axis-mid" id="axis-mid">3,072 MiB</span>
+            <span class="axis-end" id="axis-cap">6,144 MiB</span>
+          </div>
+        </div>
+
+        <ul class="memory-legend" id="memory-legend">
+          <li class="legend-item">
+            <span class="swatch seg-weights" aria-hidden="true"></span>
+            <span class="legend-label">GPU weights</span>
+            <span class="legend-value mono tabular" id="leg-weights">-- MiB</span>
+            <span class="legend-pct mono tabular" id="leg-weights-pct">--%</span>
+          </li>
+          <li class="legend-item">
+            <span class="swatch seg-kv" aria-hidden="true"></span>
+            <span class="legend-label">KV cache</span>
+            <span class="legend-value mono tabular" id="leg-kv">-- MiB</span>
+            <span class="legend-pct mono tabular" id="leg-kv-pct">--%</span>
+          </li>
+          <li class="legend-item">
+            <span class="swatch seg-compute" aria-hidden="true"></span>
+            <span class="legend-label">Compute buffer</span>
+            <span class="legend-value mono tabular" id="leg-compute">-- MiB</span>
+            <span class="legend-pct mono tabular" id="leg-compute-pct">--%</span>
+          </li>
+          <li class="legend-item">
+            <span class="swatch seg-os" aria-hidden="true"></span>
+            <span class="legend-label">OS reserve</span>
+            <span class="legend-value mono tabular" id="leg-os">-- MiB</span>
+            <span class="legend-pct mono tabular" id="leg-os-pct">--%</span>
+          </li>
+        </ul>
+
+        <p class="hero-baseline-note" id="hero-baseline-note">
+          Baseline capture (<code>nvidia-smi</code>): <span class="mono tabular">5,112 MiB</span> free before loading weights (<span class="mono tabular">1,032 MiB</span> OS/display reserve). Dashed line marks the <span class="mono">92%</span> safe ceiling.
+        </p>
+        <p class="hero-live-line mono tabular" id="hero-live-line" hidden>
+          <span class="source-badge source-measured">Live</span>
+          <span id="hero-live-summary">Connecting to telemetry bridge…</span>
+        </p>
+
+        <!-- Actionable OOM / tight margin / RAM banner (hidden when safe) -->
+        <div id="oom-banner" class="inline-alert" role="alert" hidden>
+          <div class="alert-copy">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2L1.5 13.5h13L8 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              <path d="M8 6.2v3.3M8 11.4v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <div>
+              <strong id="oom-title">Exceeds safe VRAM budget</strong>
+              <p id="oom-detail">Reduce KV cache precision or shorten context length to avoid host-RAM spillover.</p>
+            </div>
+          </div>
+          <div class="alert-actions" id="oom-actions"></div>
+        </div>
+
+        <dl class="metric-strip">
+          <div class="metric-cell">
+            <dt>Decode <span class="data-tag-inline">Est.</span></dt>
+            <dd class="metric-dd"><span id="kpi-decode" class="metric-val mono tabular">--</span> <span class="metric-unit">tok/s</span></dd>
+            <dd class="metric-note mono tabular" id="kpi-tpot">TPOT --&nbsp;ms/tok</dd>
+          </div>
+          <div class="metric-cell">
+            <dt>Prefill <span class="data-tag-inline">Est.</span></dt>
+            <dd class="metric-dd"><span id="kpi-prefill" class="metric-val mono tabular">--</span> <span class="metric-unit">tok/s</span></dd>
+            <dd class="metric-note" id="kpi-prefill-note">Tensor Cores (sm_86)</dd>
+          </div>
+          <div class="metric-cell">
+            <dt>TTFT (128-tok) <span class="data-tag-inline">Est.</span></dt>
+            <dd class="metric-dd"><span id="kpi-ttft" class="metric-val mono tabular">--</span> <span class="metric-unit">ms</span></dd>
+            <dd class="metric-note mono tabular" id="kpi-ple">Standard mmap --&nbsp;ms</dd>
+          </div>
+          <div class="metric-cell">
+            <dt>System RAM <span class="data-tag-inline">Est.</span></dt>
+            <dd class="metric-dd"><span id="kpi-ram" class="metric-val mono tabular">--</span> <span class="metric-unit">/ 23.7&nbsp;GiB</span></dd>
+            <dd class="metric-note mono tabular" id="kpi-ram-headroom">-- GiB headroom</dd>
+          </div>
+        </dl>
+      </section>
+
+      <!-- CONTROL BENTO TILE (4 cols): Configuration & Tuning -->
+      <section class="bento-card span-4 config-card" aria-labelledby="config-heading">
+        <div class="card-head">
+          <h2 id="config-heading" class="card-title">Configuration</h2>
+          <button type="button" id="btn-reset-config" class="btn-link">Reset defaults</button>
+        </div>
+
+        <div class="control-block">
+          <fieldset class="choice-fieldset">
+            <legend class="control-label">Quantization</legend>
+            <div class="quant-grid" id="quant-options">
+              <label class="choice-tile">
+                <input type="radio" name="quant" value="AD-IQ4_XS" checked>
+                <span class="choice-main mono">AD-IQ4_XS</span>
+                <span class="choice-sub" data-quant-sub="AD-IQ4_XS">35.4 GB &middot; balanced</span>
+              </label>
+              <label class="choice-tile">
+                <input type="radio" name="quant" value="AD-IQ3_S">
+                <span class="choice-main mono">AD-IQ3_S</span>
+                <span class="choice-sub" data-quant-sub="AD-IQ3_S">29.8 GB &middot; lighter</span>
+              </label>
+              <label class="choice-tile">
+                <input type="radio" name="quant" value="AD-Q4_K_M">
+                <span class="choice-main mono">AD-Q4_K_M</span>
+                <span class="choice-sub" data-quant-sub="AD-Q4_K_M">39.2 GB &middot; high RAM</span>
+              </label>
+              <label class="choice-tile">
+                <input type="radio" name="quant" value="AD-IQ2_XS">
+                <span class="choice-main mono">AD-IQ2_XS</span>
+                <span class="choice-sub" data-quant-sub="AD-IQ2_XS">23.1 GB &middot; fastest</span>
+              </label>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="control-block">
+          <fieldset class="choice-fieldset">
+            <legend class="control-label">KV cache precision</legend>
+            <div class="segmented-control kv-control">
+              <label class="seg-option">
+                <input type="radio" name="kv" value="f16">
+                <span class="mono">f16</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="kv" value="q8_0" checked>
+                <span class="mono">q8_0</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="kv" value="q4_0">
+                <span class="mono">q4_0</span>
+              </label>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="control-block">
+          <div class="slider-header">
+            <label for="rng-ctx" class="control-label">Context window</label>
+            <output id="out-ctx" for="rng-ctx" class="slider-readout mono tabular">32,768 tok</output>
+          </div>
+          <input type="range" id="rng-ctx" class="styled-range" min="0" max="4" step="1" value="2" aria-valuetext="32,768 tokens">
+          <div class="range-ticks mono tabular" aria-hidden="true">
+            <span>8K</span>
+            <span>16K</span>
+            <span>32K</span>
+            <span>64K</span>
+            <span>128K</span>
+          </div>
+        </div>
+
+        <div class="control-block toggles-row">
+          <label class="toggle-item" id="lora-toggle-label">
+            <input type="checkbox" id="chk-lora" checked>
+            <span class="toggle-text">
+              <span class="toggle-name">Repair LoRA</span>
+              <span class="toggle-sub" id="lora-sub">+95 MiB VRAM</span>
+            </span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="chk-thinking" checked>
+            <span class="toggle-text">
+              <span class="toggle-name">Thinking preset</span>
+              <span class="toggle-sub" id="thinking-sub">T 1.00 &middot; P 0.95</span>
+            </span>
+          </label>
+        </div>
+
+        <details class="advanced-details">
+          <summary>Sampling &amp; micro-batch</summary>
+          <div class="advanced-grid">
+            <div class="slider-row">
+              <div class="slider-header">
+                <label for="rng-temp" class="control-label">Temperature</label>
+                <output id="out-temp" for="rng-temp" class="slider-readout mono tabular">1.00</output>
+              </div>
+              <input type="range" id="rng-temp" class="styled-range" min="0" max="1.5" step="0.05" value="1.00">
+            </div>
+            <div class="slider-row">
+              <div class="slider-header">
+                <label for="rng-topp" class="control-label">Top-P</label>
+                <output id="out-topp" for="rng-topp" class="slider-readout mono tabular">0.95</output>
+              </div>
+              <input type="range" id="rng-topp" class="styled-range" min="0.50" max="1.00" step="0.01" value="0.95">
+            </div>
+            <div class="slider-row">
+              <div class="slider-header">
+                <label for="rng-topk" class="control-label">Top-K</label>
+                <output id="out-topk" for="rng-topk" class="slider-readout mono tabular">20</output>
+              </div>
+              <input type="range" id="rng-topk" class="styled-range" min="1" max="100" step="1" value="20">
+            </div>
+            <div class="slider-row">
+              <div class="slider-header">
+                <label for="rng-ub" class="control-label">Micro-batch (-ub)</label>
+                <output id="out-ub" for="rng-ub" class="slider-readout mono tabular">1024</output>
+              </div>
+              <input type="range" id="rng-ub" class="styled-range" min="256" max="2048" step="256" value="1024">
+            </div>
+            <div class="slider-row">
+              <div class="slider-header">
+                <label for="rng-pres" class="control-label">Presence penalty</label>
+                <output id="out-pres" for="rng-pres" class="slider-readout mono tabular">0.0</output>
+              </div>
+              <input type="range" id="rng-pres" class="styled-range" min="0" max="2.0" step="0.1" value="0.0">
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- ENGINE COMPARISON CHART (5 cols) -->
+      <section class="bento-card span-5 chart-card" aria-labelledby="compare-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="compare-heading" class="card-title">Engine Comparison</h2>
+            <p class="card-meta" id="compare-meta">Estimated curve for current quant &amp; context</p>
+          </div>
+          <div class="metric-toggle-group" role="group" aria-label="Comparison metric">
+            <button type="button" class="metric-chip" data-metric="decode" aria-pressed="true">Decode</button>
+            <button type="button" class="metric-chip" data-metric="prefill" aria-pressed="false">Prefill</button>
+            <button type="button" class="metric-chip" data-metric="vram" aria-pressed="false">VRAM</button>
+          </div>
+        </div>
+
+        <figure class="chart-figure">
+          <div id="comparison-bars" class="comparison-bars" aria-live="polite"></div>
+          <figcaption class="chart-caption">
+            <span class="caption-series"><span class="series-dot dot-llama" aria-hidden="true"></span> llama.cpp CUDA</span>
+            <span class="caption-series"><span class="series-dot dot-strata" aria-hidden="true"></span> Strata CUDA + PLE</span>
+            <span class="caption-unit" id="chart-unit-label">tok/s (higher is faster)</span>
+          </figcaption>
+        </figure>
+      </section>
+
+      <!-- LAUNCH COMMANDS (7 cols) -->
+      <section class="bento-card span-7 command-card" aria-labelledby="cmd-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="cmd-heading" class="card-title">Launch Command</h2>
+            <p class="card-meta">Synced live with engine switch, quant, KV cache, and sampling sliders</p>
+          </div>
+          <div class="inline-tabs" id="cmd-tabs" focusgroup="tablist nomemory" aria-label="Command variant">
+            <button type="button" id="cmd-tab-llama" role="tab" aria-selected="true" aria-controls="panel-llama" focusgroupstart>llama.cpp</button>
+            <button type="button" id="cmd-tab-strata" role="tab" aria-selected="false" aria-controls="panel-strata">Strata</button>
+            <button type="button" id="cmd-tab-download" role="tab" aria-selected="false" aria-controls="panel-download">Download</button>
+          </div>
+        </div>
+
+        <div class="tab-panels-stack">
+          <div role="tabpanel" id="panel-llama" aria-labelledby="cmd-tab-llama" tabindex="0">
+            <div class="code-surface">
+              <div class="code-bar">
+                <div class="code-bar-left">
+                  <span class="code-label mono">127.0.0.1:8080</span>
+                  <fieldset class="shell-switch" aria-label="Shell syntax">
+                    <legend class="visually-hidden">Shell syntax</legend>
+                    <label><input type="radio" name="shell-mode" value="ps" checked><span>PowerShell</span></label>
+                    <label><input type="radio" name="shell-mode" value="bash"><span>Bash</span></label>
+                  </fieldset>
+                </div>
+                <span class="copy-wrap">
+                  <button type="button" class="copy-btn" command="--copy" commandfor="cmd-code-llama" aria-label="Copy llama.cpp launch command">
+                    <svg class="icon-copy" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="5" y="5" width="8.5" height="8.5" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+                      <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" stroke="currentColor" stroke-width="1.4"/>
+                    </svg>
+                    <svg class="icon-check" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 8.5l3.2 3.2L13 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span>Copy</span>
+                  </button>
+                  <span class="copy-tip" role="status"></span>
+                </span>
+              </div>
+              <pre><code id="cmd-code-llama" class="mono"></code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-strata" aria-labelledby="cmd-tab-strata" hidden="until-found">
+            <div class="code-surface">
+              <div class="code-bar">
+                <div class="code-bar-left">
+                  <span class="code-label mono">127.0.0.1:8095</span>
+                  <fieldset class="shell-switch" aria-label="Shell syntax">
+                    <legend class="visually-hidden">Shell syntax</legend>
+                    <label><input type="radio" name="shell-mode-strata" value="ps" checked><span>PowerShell</span></label>
+                    <label><input type="radio" name="shell-mode-strata" value="bash"><span>Bash</span></label>
+                  </fieldset>
+                </div>
+                <span class="copy-wrap">
+                  <button type="button" class="copy-btn" command="--copy" commandfor="cmd-code-strata" aria-label="Copy Strata launch command">
+                    <svg class="icon-copy" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="5" y="5" width="8.5" height="8.5" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+                      <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" stroke="currentColor" stroke-width="1.4"/>
+                    </svg>
+                    <svg class="icon-check" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 8.5l3.2 3.2L13 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span>Copy</span>
+                  </button>
+                  <span class="copy-tip" role="status"></span>
+                </span>
+              </div>
+              <pre><code id="cmd-code-strata" class="mono"></code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-download" aria-labelledby="cmd-tab-download" hidden="until-found">
+            <div class="code-surface">
+              <div class="code-bar">
+                <div class="code-bar-left">
+                  <span class="code-label mono">hf download</span>
+                  <fieldset class="shell-switch" aria-label="Shell syntax">
+                    <legend class="visually-hidden">Shell syntax</legend>
+                    <label><input type="radio" name="shell-mode-dl" value="ps" checked><span>PowerShell</span></label>
+                    <label><input type="radio" name="shell-mode-dl" value="bash"><span>Bash</span></label>
+                  </fieldset>
+                </div>
+                <span class="copy-wrap">
+                  <button type="button" class="copy-btn" command="--copy" commandfor="cmd-code-download" aria-label="Copy model download command">
+                    <svg class="icon-copy" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="5" y="5" width="8.5" height="8.5" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+                      <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5" stroke="currentColor" stroke-width="1.4"/>
+                    </svg>
+                    <svg class="icon-check" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M3 8.5l3.2 3.2L13 4.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                    <span>Copy</span>
+                  </button>
+                  <span class="copy-tip" role="status"></span>
+                </span>
+              </div>
+              <pre><code id="cmd-code-download" class="mono"></code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- BENCHMARK RUNS TABLE (8 cols) -->
+      <section class="bento-card span-8 runs-card" aria-labelledby="runs-heading">
+        <div class="card-head runs-head">
+          <div>
+            <h2 id="runs-heading" class="card-title">Benchmark Runs</h2>
+            <p class="card-meta" id="runs-summary">0 measured, 4 sample estimates</p>
+          </div>
+          <div class="runs-toolbar">
+            <fieldset class="segmented-control filter-control">
+              <legend class="visually-hidden">Filter runs by source</legend>
+              <label class="seg-option">
+                <input type="radio" name="run-filter" value="all" checked>
+                <span>All</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="run-filter" value="measured">
+                <span>Measured</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="run-filter" value="sample">
+                <span>Sample</span>
+              </label>
+            </fieldset>
+            <div class="runs-actions">
+              <button type="button" id="btn-export-csv" class="btn btn-small">Export CSV</button>
+              <button type="button" id="btn-export-json" class="btn btn-small">Export JSON</button>
+              <button type="button" id="btn-clear-runs" class="btn btn-small btn-danger-quiet">Clear</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="live-turn-strip" class="live-turn-strip" aria-live="polite" hidden>
+          <div class="live-turn-head">
+            <span class="source-badge source-measured" id="live-turn-badge">qagent live</span>
+            <span class="mono tabular live-turn-metrics" id="live-turn-metrics">streaming…</span>
+          </div>
+          <p class="mono live-turn-preview" id="live-turn-preview"></p>
+        </div>
+
+        <div id="runs-empty" class="empty-state" hidden>
+          <p class="empty-title" id="empty-title">No benchmark runs stored yet</p>
+          <p class="empty-desc" id="empty-desc">Import a <code>llama-server</code> timings JSON, Prometheus <code>/metrics</code> snippet, or CSV file to track real measurements on this GPU.</p>
+          <div class="empty-actions">
+            <button type="button" id="btn-empty-import" class="btn btn-primary btn-small">Import run</button>
+            <button type="button" id="btn-empty-restore" class="btn btn-small">Load sample estimates</button>
+          </div>
+        </div>
+
+        <div id="runs-table-region" tabindex="0" role="region" aria-labelledby="runs-caption" class="table-wrapper">
+          <table id="runs-table" class="runs-table">
+            <caption id="runs-caption" class="visually-hidden">Sortable benchmark runs comparing engines, quantizations, KV cache, throughput, latency, and VRAM usage</caption>
+            <thead>
+              <tr>
+                <th scope="col" data-type="text">
+                  <button type="button" commandfor="runs-table" command="--sort" aria-description="Sortable">
+                    Engine
+                    <svg class="sort-icon" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path class="sort-up" d="M3 5l3-3 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      <path class="sort-down" d="M3 7l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-type="text">
+                  <button type="button" commandfor="runs-table" command="--sort" aria-description="Sortable">
+                    Quant
+                    <svg class="sort-icon" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path class="sort-up" d="M3 5l3-3 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      <path class="sort-down" d="M3 7l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-type="number">
+                  <button type="button" commandfor="runs-table" command="--sort" aria-description="Sortable">
+                    KV / Ctx
+                    <svg class="sort-icon" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path class="sort-up" d="M3 5l3-3 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      <path class="sort-down" d="M3 7l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" aria-sort="descending" class="num-col">
+                  <button type="button" commandfor="runs-table" command="--sort" aria-description="Sortable">
+                    Decode
+                    <svg class="sort-icon" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path class="sort-up" d="M3 5l3-3 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      <path class="sort-down" d="M3 7l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" class="num-col">
+                  <button type="button" commandfor="runs-table" command="--sort" aria-description="Sortable">
+                    Prefill
+                    <svg class="sort-icon" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path class="sort-up" d="M3 5l3-3 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      <path class="sort-down" d="M3 7l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" class="num-col">
+                  <button type="button" commandfor="runs-table" command="--sort" aria-description="Sortable">
+                    TTFT
+                    <svg class="sort-icon" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path class="sort-up" d="M3 5l3-3 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      <path class="sort-down" d="M3 7l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col" data-type="number" class="num-col">
+                  <button type="button" commandfor="runs-table" command="--sort" aria-description="Sortable">
+                    VRAM
+                    <svg class="sort-icon" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <path class="sort-up" d="M3 5l3-3 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      <path class="sort-down" d="M3 7l3 3 3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </th>
+                <th scope="col">Source</th>
+                <th scope="col"><span class="visually-hidden">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody id="runs-tbody"></tbody>
+          </table>
+        </div>
+        <div id="sort-status" class="visually-hidden" role="status"></div>
+      </section>
+
+      <!-- HARDWARE BASELINE + LIVE KERNEL & DISK TELEMETRY (4 cols) -->
+      <section class="bento-card span-4 hardware-card" id="hardware-card" aria-labelledby="hw-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="hw-heading" class="card-title">Hardware &amp; Kernel</h2>
+            <p class="card-meta" id="hw-meta">docs/hardware_baseline.txt</p>
+          </div>
+          <span class="source-badge source-measured" id="hw-source-badge">Captured</span>
+        </div>
+
+        <div class="sync-control-row" id="sync-control-row">
+          <span class="control-label">Telemetry cadence</span>
+          <fieldset class="segmented-control sync-control" aria-label="Hardware sync cadence">
+            <legend class="visually-hidden">Hardware sync cadence</legend>
+            <label class="seg-option"><input type="radio" name="sync-hz" value="auto" checked><span>Auto</span></label>
+            <label class="seg-option"><input type="radio" name="sync-hz" value="1"><span class="mono">1Hz</span></label>
+            <label class="seg-option"><input type="radio" name="sync-hz" value="10"><span class="mono">10Hz</span></label>
+            <label class="seg-option"><input type="radio" name="sync-hz" value="50"><span class="mono">50Hz</span></label>
+            <label class="seg-option"><input type="radio" name="sync-hz" value="100"><span class="mono">100Hz</span></label>
+          </fieldset>
+        </div>
+
+        <dl class="spec-list" id="hw-live-list" hidden>
+          <div class="spec-row">
+            <dt>Sync link</dt>
+            <dd class="mono tabular" id="live-sync-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Engine (:8080 / :8095)</dt>
+            <dd class="mono tabular" id="live-engine-stat">Offline</dd>
+          </div>
+          <div class="spec-row">
+            <dt>GPU / MemCtrl / Temp</dt>
+            <dd class="mono tabular" id="live-gpu-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Live VRAM used</dt>
+            <dd class="mono tabular" id="live-vram-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Power / Clocks</dt>
+            <dd class="mono tabular" id="live-power-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>PCIe link &amp; TX / RX</dt>
+            <dd class="mono tabular" id="live-pcie-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>CPU / Host RAM</dt>
+            <dd class="mono tabular" id="live-ram-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Kernel commit / NP</dt>
+            <dd class="mono tabular" id="live-kernel-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>NVMe I/O (R / W)</dt>
+            <dd class="mono tabular" id="live-disk-io-stat">—</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Disk free</dt>
+            <dd class="mono tabular" id="live-disk-free-stat">—</dd>
+          </div>
+        </dl>
+
+        <dl class="spec-list hw-baseline-list">
+          <div class="spec-row">
+            <dt>Baseline GPU</dt>
+            <dd>RTX 3050 6GB Laptop</dd>
+          </div>
+          <div class="spec-row">
+            <dt>VRAM total / free</dt>
+            <dd class="mono tabular">6,144 / 5,112 MiB</dd>
+          </div>
+          <div class="spec-row">
+            <dt>OS reserve / Driver</dt>
+            <dd class="mono tabular">1,032 MiB &middot; 621.40</dd>
+          </div>
+          <div class="spec-row">
+            <dt>RAM baseline</dt>
+            <dd class="mono tabular">23.7 GiB (sm_86)</dd>
+          </div>
+        </dl>
+
+        <p class="card-footnote" id="active-model-footnote">
+          Active profile: 35B total / 3.8B active MoE, 10 attention layers (3:1 hybrid). Uses lazy <code>mmap</code> streaming so disk size can exceed host RAM. Figures marked <strong>Est.</strong> or <strong>Sample</strong> are modeled until real runs are imported.
+        </p>
+      </section>
+
+    </div>
+  </main>
+
+  <footer class="app-footer">
+    <span>LeanLLM-6GB &middot; Reference baseline captured from local hardware via <code>nvidia-smi</code></span>
+    <button type="button" id="btn-restore-samples" class="btn-link">Restore sample estimates</button>
+  </footer>
+
+  <!-- IMPORT TELEMETRY MODAL -->
+  <dialog id="import-dialog" class="modal-dialog" closedby="any" aria-labelledby="import-dialog-title">
+    <form id="import-form" novalidate>
+      <div class="dialog-head">
+        <h2 id="import-dialog-title">Import telemetry run</h2>
+        <button type="button" data-close-dialog="import-dialog" class="btn btn-icon" aria-label="Close import dialog">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <p class="dialog-desc">Paste raw JSON from <code>llama-server</code> (<code>timings</code>), Strata <code>/v1/telemetry</code>, Prometheus <code>/metrics</code> lines, or CSV rows, or load a file from disk.</p>
+
+      <div class="field-group">
+        <label for="import-textarea" class="control-label">Telemetry payload</label>
+        <textarea id="import-textarea" rows="7" class="mono code-input" aria-describedby="import-format-hint import-error" placeholder="Paste llama-server JSON, Prometheus /metrics, or CSV here..."></textarea>
+        <p id="import-format-hint" class="field-hint">CSV columns: <code>engine,quant,kv,ctx,decode_tps,prefill_tps,ttft_ms,vram_mb</code>. Missing fields display as <code>N/A</code> dash and mark the run <code>Partial</code>.</p>
+      </div>
+
+      <div id="import-error" class="inline-alert alert-error" role="alert" hidden>
+        <div class="alert-copy">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 4.8v3.7M8 10.9v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <div>
+            <strong id="import-error-title">Could not parse payload</strong>
+            <p id="import-error-detail"></p>
+          </div>
+        </div>
+      </div>
+
+      <div class="dialog-aux-row">
+        <label class="file-label" for="import-file">
+          <span class="control-label">Or upload .json / .csv / .txt</span>
+          <input id="import-file" type="file" accept=".json,.csv,.txt" class="file-input">
+        </label>
+        <button type="button" id="btn-insert-sample-json" class="btn btn-small">Insert sample JSON</button>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" data-close-dialog="import-dialog" class="btn">Cancel</button>
+        <button type="submit" id="btn-submit-import" class="btn btn-primary">Parse &amp; add run</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ADD CUSTOM MODEL MODAL -->
+  <dialog id="model-dialog" class="modal-dialog" closedby="any" aria-labelledby="model-dialog-title">
+    <form id="custom-model-form" novalidate>
+      <div class="dialog-head">
+        <h2 id="model-dialog-title">Add custom model profile</h2>
+        <button type="button" data-close-dialog="model-dialog" class="btn btn-icon" aria-label="Close add model dialog">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <p class="dialog-desc">Save a local GGUF profile to estimate its VRAM headroom and generate matching launch commands. Saved locally in your browser.</p>
+
+      <div class="form-grid-2">
+        <div class="field-group span-full">
+          <label for="cm-name" class="control-label">Display name</label>
+          <input id="cm-name" type="text" required placeholder="e.g. Qwen3-8B-Instruct">
+        </div>
+        <div class="field-group span-full">
+          <label for="cm-repo" class="control-label">Hugging Face repo or local path</label>
+          <input id="cm-repo" type="text" required class="mono" placeholder="e.g. bartowski/Qwen3-8B-GGUF">
+        </div>
+        <div class="field-group">
+          <label for="cm-gpu-mb" class="control-label">GPU weights (MiB)</label>
+          <input id="cm-gpu-mb" type="number" min="256" max="16384" step="1" required value="3100" class="mono tabular">
+        </div>
+        <div class="field-group">
+          <label for="cm-kv-kb" class="control-label">KV f16 (KiB / token)</label>
+          <input id="cm-kv-kb" type="number" min="1" max="512" step="0.5" required value="32" class="mono tabular">
+        </div>
+        <div class="field-group">
+          <label for="cm-ram-gb" class="control-label">Host RAM (GiB)</label>
+          <input id="cm-ram-gb" type="number" min="1" max="128" step="0.1" required value="6.5" class="mono tabular">
+        </div>
+        <div class="field-group">
+          <label for="cm-disk-gb" class="control-label">Disk size (GB)</label>
+          <input id="cm-disk-gb" type="number" min="0.5" max="200" step="0.1" required value="5.2" class="mono tabular">
+        </div>
+        <div class="field-group">
+          <label for="cm-decode" class="control-label">Est. decode (tok/s)</label>
+          <input id="cm-decode" type="number" min="1" max="500" step="0.1" required value="38.0" class="mono tabular">
+        </div>
+        <div class="field-group">
+          <label for="cm-prefill" class="control-label">Est. prefill (tok/s)</label>
+          <input id="cm-prefill" type="number" min="5" max="5000" step="1" required value="260" class="mono tabular">
+        </div>
+      </div>
+
+      <div id="model-form-error" class="inline-alert alert-error" role="alert" hidden>
+        <div class="alert-copy">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 4.8v3.7M8 10.9v.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <div>
+            <strong>Check model fields</strong>
+            <p id="model-form-error-detail">Please provide valid names and numeric values within range.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" data-close-dialog="model-dialog" class="btn">Cancel</button>
+        <button type="submit" id="btn-save-model" class="btn btn-primary">Save profile</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- CONFIRM CLEAR DIALOG (when measured runs exist) -->
+  <dialog id="clear-dialog" class="modal-dialog modal-compact" closedby="any" aria-labelledby="clear-dialog-title">
+    <form id="clear-form">
+      <div class="dialog-head">
+        <h2 id="clear-dialog-title">Clear all benchmark runs?</h2>
+        <button type="button" data-close-dialog="clear-dialog" class="btn btn-icon" aria-label="Close confirmation dialog">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <p class="dialog-desc" id="clear-dialog-desc">This removes your imported measured runs from local storage. You can still undo immediately from the toast notification.</p>
+      <div class="dialog-actions">
+        <button type="button" data-close-dialog="clear-dialog" class="btn">Keep runs</button>
+        <button type="submit" class="btn btn-danger-solid">Clear all</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ACCESSIBLE TOAST REGION -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
+  <div id="sr-live" class="visually-hidden" aria-live="polite"></div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
