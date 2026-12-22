@@ -298,7 +298,7 @@ def compare_run_summaries(run_a: dict[str, Any], run_b: dict[str, Any]) -> dict[
         if va is not None and vb is not None and va != 0:
             pct = round(((vb - va) / abs(va)) * 100.0, 1)
         improved = None
-        if pct is not None:
+        if pct is not None and pct != 0:
             improved = (pct < 0) if lower_is_better else (pct > 0)
         return {
             "label": label,
