@@ -368,7 +368,10 @@ def test_compaction_preserves_system_prompt_and_pinned_facts(strategy: str) -> N
 
     assert len(mgr.compaction_events) >= 3
     if strategy == "sliding_summary":
-        assert any("NOVA-7319" in line for line in mgr.summary_lines)
+        assert len(mgr.summary_lines) > 24
+        final_sys = mgr.build_messages({"role": "user", "content": "final"})[0]["content"]
+        assert "PIN_EARLY_TOKEN=NOVA-7319" in final_sys
+        assert "PIN_MID_TOKEN=QUASAR-4821" in final_sys
 
 
 def test_harness_summary_truncation_and_cached_vs_reprefill_ttft() -> None:

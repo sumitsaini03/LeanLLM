@@ -944,6 +944,7 @@ class SessionContextManager:
 
     history: list[dict[str, Any]] = field(default_factory=list)
     summary_lines: list[str] = field(default_factory=list)
+    pinned_markers: list[str] = field(default_factory=list)
     compaction_events: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -954,10 +955,13 @@ class SessionContextManager:
         blocks = [self.system_prompt.strip()]
         if self.pinned_facts:
             blocks.append("PINNED_FACTS (never drop):\n" + "\n".join(f"- {f}" for f in self.pinned_facts))
-        if self.summary_lines and self.compact_strategy == "sliding_summary":
-            # Cap summary growth so summary itself never explodes the context window
-            kept = self.summary_lines[-24:]
-            blocks.append("COMPACTED_HISTORY_SUMMARY:\n" + "\n".join(kept))
+        if self.compact_strategy == "sliding_summary":
+            if self.pinned_markers:
+                blocks.append("PRESERVED_SESSION_MARKERS:\n" + "\n".join(f"- {m}" for m in self.pinned_markers))
+            if self.summary_lines:
+                # Cap rolling prose lines so summary stays bounded while extracted markers stay pinned above
+                kept = self.summary_lines[-24:]
+                blocks.append("COMPACTED_HISTORY_SUMMARY:\n" + "\n".join(kept))
         return {"role": "system", "content": "\n\n".join(blocks)}
 
     def build_messages(self, next_user_msg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -966,8 +970,11 @@ class SessionContextManager:
     def _summarize_message(self, msg: dict[str, Any]) -> str:
         role = msg.get("role", "user")
         txt = str(msg.get("content") or "").replace("\n", " ").strip()
-        # Preserve any tagged pinned markers or calibration values if present in dropped turns
+        # Preserve any tagged pinned markers or calibration values unconditionally across compactions
         markers = re.findall(r"(?:PIN|FACT|KEY|RECALL)_[A-Z0-9_]+=[A-Za-z0-9._-]+", txt)
+        for marker in markers:
+            if marker not in self.pinned_markers:
+                self.pinned_markers.append(marker)
         head = txt[:96]
         if markers:
             return f"[{role}] {head}... | preserved={','.join(markers)}"
