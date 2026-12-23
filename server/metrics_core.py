@@ -87,15 +87,68 @@ def compute_goodput_and_output_tps(
 
     Never averages per-turn rates and never counts prompt tokens.
     Guarantees goodput_tps <= output_tps for the exact same turns.
+    Tracks exact per-turn and aggregate SLO failure breakdown.
     """
-    valid = [
-        t for t in turns
-        if t.get("completion_tokens") is not None
-        and float(t["completion_tokens"]) >= 0
-        and t.get("ttft_ms") is not None
-        and (t.get("tpot_ms") is not None or t.get("itl_p95_ms") is not None)
-        and (t.get("busy_ms") is not None and float(t["busy_ms"]) > 0)
-    ]
+    valid: list[tuple[int, dict[str, Any]]] = []
+    slo_fail_missing = 0
+    turn_failures: list[dict[str, Any]] = []
+    itl_metric_counts = {"itl_p95_ms": 0, "tpot_ms": 0}
+
+    for idx, t in enumerate(turns):
+        has_out = t.get("completion_tokens") is not None and float(t["completion_tokens"]) >= 0
+        has_ttft = t.get("ttft_ms") is not None
+        has_itl = t.get("tpot_ms") is not None or t.get("itl_p95_ms") is not None
+        has_busy = t.get("busy_ms") is not None and float(t["busy_ms"]) > 0
+        if has_out and has_ttft and has_itl and has_busy:
+            valid.append((idx, t))
+        else:
+            slo_fail_missing += 1
+            missing_fields: list[str] = []
+            if not has_out:
+                missing_fields.append("completion_tokens")
+            if not has_ttft:
+                missing_fields.append("ttft_ms")
+            if not has_itl:
+                missing_fields.append("itl_ms")
+            if not has_busy:
+                missing_fields.append("busy_ms")
+            turn_failures.append({
+                "index": idx,
+                "turn_id": t.get("turn_id"),
+                "task_name": t.get("task_name"),
+                "failed_conditions": ["missing_metrics"],
+                "missing_fields": missing_fields,
+                "ttft_ms": t.get("ttft_ms"),
+                "itl_ms": t.get("itl_p95_ms") if t.get("itl_p95_ms") is not None else t.get("tpot_ms"),
+                "tpot_ms": t.get("tpot_ms"),
+                "itl_metric": None,
+            })
+
+    empty_breakdown = {
+        "pass": 0,
+        "fail_ttft": 0,
+        "fail_itl": 0,
+        "fail_both": 0,
+        "fail_missing": slo_fail_missing,
+        "itl_p95_fail_tpot_pass": 0,
+        "tool_call_buffered_gap_count": 0,
+        "total_turns": len(turns),
+        "slo_total": len(valid),
+        "slo_ttft_ms": slo_ttft_ms,
+        "slo_itl_ms": slo_itl_ms,
+        "itl_metric_counts": itl_metric_counts,
+        "turn_failures": turn_failures,
+        "homogeneous": True,
+        "distinct_configs": [],
+    }
+    distinct_sigs = sorted({
+        (str(t.get("engine") or ""), str(t.get("model") or ""), str(t.get("quant") or ""), str(t.get("kv") or ""))
+        for t in turns
+        if t.get("model")
+    })
+    homogeneous = len(distinct_sigs) <= 1
+    empty_breakdown["homogeneous"] = homogeneous
+    empty_breakdown["distinct_configs"] = [list(s) for s in distinct_sigs]
     if not valid:
         return {
             "goodput_tps": None,
@@ -103,12 +156,21 @@ def compute_goodput_and_output_tps(
             "slo_pct": None,
             "slo_pass": 0,
             "slo_total": 0,
+            "slo_fail_ttft": 0,
+            "slo_fail_itl": 0,
+            "slo_fail_both": 0,
+            "slo_fail_missing": slo_fail_missing,
             "slo_output_tokens": 0,
             "total_output_tokens": 0,
             "busy_s": 0.0,
+            "slo_breakdown": empty_breakdown,
         }
 
-    total_busy_s = window_s if (window_s is not None and window_s > 0) else sum(float(t["busy_ms"]) for t in valid) / 1000.0
+    total_busy_s = (
+        window_s
+        if (window_s is not None and window_s > 0)
+        else sum(float(t["busy_ms"]) for _, t in valid) / 1000.0
+    )
     if total_busy_s <= 0:
         return {
             "goodput_tps": None,
@@ -116,19 +178,97 @@ def compute_goodput_and_output_tps(
             "slo_pct": None,
             "slo_pass": 0,
             "slo_total": len(valid),
+            "slo_fail_ttft": 0,
+            "slo_fail_itl": 0,
+            "slo_fail_both": 0,
+            "slo_fail_missing": slo_fail_missing,
             "slo_output_tokens": 0,
             "total_output_tokens": 0,
             "busy_s": 0.0,
+            "slo_breakdown": empty_breakdown,
         }
 
     total_out = 0
     slo_out = 0
     slo_pass = 0
-    for t in valid:
+    slo_fail_ttft = 0
+    slo_fail_itl = 0
+    slo_fail_both = 0
+    itl_p95_fail_tpot_pass = 0
+    tool_call_buffered_gap_count = 0
+    for idx, t in valid:
         out_tok = int(t["completion_tokens"])
         total_out += out_tok
-        itl_val = float(t["itl_p95_ms"] if t.get("itl_p95_ms") is not None else t["tpot_ms"])
-        if float(t["ttft_ms"]) <= slo_ttft_ms and itl_val <= slo_itl_ms:
+        if t.get("itl_p95_ms") is not None:
+            itl_val = float(t["itl_p95_ms"])
+            itl_metric = "itl_p95_ms"
+        else:
+            itl_val = float(t["tpot_ms"])
+            itl_metric = "tpot_ms"
+        itl_metric_counts[itl_metric] += 1
+        ttft_val = float(t["ttft_ms"])
+        failed_ttft = ttft_val > slo_ttft_ms
+        failed_itl = itl_val > slo_itl_ms
+        tpot_pass_itl_fail = (
+            failed_itl
+            and itl_metric == "itl_p95_ms"
+            and t.get("tpot_ms") is not None
+            and float(t["tpot_ms"]) <= slo_itl_ms
+        )
+        tc_buffered_gap = bool(tpot_pass_itl_fail and (t.get("tool_calls") or 0) > 0)
+        if tpot_pass_itl_fail:
+            itl_p95_fail_tpot_pass += 1
+        if tc_buffered_gap:
+            tool_call_buffered_gap_count += 1
+        if failed_ttft and failed_itl:
+            slo_fail_both += 1
+            conds = ["ttft", "itl"]
+            if tc_buffered_gap:
+                conds.append("tool_call_buffered_gap")
+            turn_failures.append({
+                "index": idx,
+                "turn_id": t.get("turn_id"),
+                "task_name": t.get("task_name"),
+                "failed_conditions": conds,
+                "ttft_ms": ttft_val,
+                "itl_ms": itl_val,
+                "tpot_ms": t.get("tpot_ms"),
+                "itl_metric": itl_metric,
+                "tpot_pass_itl_p95_fail": tpot_pass_itl_fail,
+                "tool_call_buffered_gap": tc_buffered_gap,
+            })
+        elif failed_ttft:
+            slo_fail_ttft += 1
+            turn_failures.append({
+                "index": idx,
+                "turn_id": t.get("turn_id"),
+                "task_name": t.get("task_name"),
+                "failed_conditions": ["ttft"],
+                "ttft_ms": ttft_val,
+                "itl_ms": itl_val,
+                "tpot_ms": t.get("tpot_ms"),
+                "itl_metric": itl_metric,
+                "tpot_pass_itl_p95_fail": False,
+                "tool_call_buffered_gap": False,
+            })
+        elif failed_itl:
+            slo_fail_itl += 1
+            conds = ["itl"]
+            if tc_buffered_gap:
+                conds.append("tool_call_buffered_gap")
+            turn_failures.append({
+                "index": idx,
+                "turn_id": t.get("turn_id"),
+                "task_name": t.get("task_name"),
+                "failed_conditions": conds,
+                "ttft_ms": ttft_val,
+                "itl_ms": itl_val,
+                "tpot_ms": t.get("tpot_ms"),
+                "itl_metric": itl_metric,
+                "tpot_pass_itl_p95_fail": tpot_pass_itl_fail,
+                "tool_call_buffered_gap": tc_buffered_gap,
+            })
+        else:
             slo_pass += 1
             slo_out += out_tok
 
@@ -137,15 +277,37 @@ def compute_goodput_and_output_tps(
     # Hard invariant guard against float rounding drift
     if goodput_tps > output_tps:
         goodput_tps = output_tps
+    breakdown = {
+        "pass": slo_pass,
+        "fail_ttft": slo_fail_ttft,
+        "fail_itl": slo_fail_itl,
+        "fail_both": slo_fail_both,
+        "fail_missing": slo_fail_missing,
+        "itl_p95_fail_tpot_pass": itl_p95_fail_tpot_pass,
+        "tool_call_buffered_gap_count": tool_call_buffered_gap_count,
+        "total_turns": len(turns),
+        "slo_total": len(valid),
+        "slo_ttft_ms": slo_ttft_ms,
+        "slo_itl_ms": slo_itl_ms,
+        "itl_metric_counts": itl_metric_counts,
+        "turn_failures": turn_failures,
+        "homogeneous": homogeneous,
+        "distinct_configs": [list(s) for s in distinct_sigs],
+    }
     return {
         "goodput_tps": goodput_tps,
         "output_tps": output_tps,
         "slo_pct": round((slo_pass / len(valid)) * 100.0, 1),
         "slo_pass": slo_pass,
         "slo_total": len(valid),
+        "slo_fail_ttft": slo_fail_ttft,
+        "slo_fail_itl": slo_fail_itl,
+        "slo_fail_both": slo_fail_both,
+        "slo_fail_missing": slo_fail_missing,
         "slo_output_tokens": slo_out,
         "total_output_tokens": total_out,
         "busy_s": round(total_busy_s, 3),
+        "slo_breakdown": breakdown,
     }
 
 
@@ -210,7 +372,7 @@ def summarize_run_turns(
     vrams = [float(t["vram_used_mb"]) for t in turns if t.get("vram_used_mb") is not None]
     rams = [float(t["ram_used_gb"]) for t in turns if t.get("ram_used_gb") is not None]
 
-    # Energy strictly over turns that actually have BOTH integrated gpu_energy_j and completion_tokens
+    # GPU energy strictly over turns that actually have BOTH integrated gpu_energy_j and completion_tokens
     energy_turns = [
         t for t in turns
         if t.get("gpu_energy_j") is not None and float(t["gpu_energy_j"]) > 0
@@ -222,6 +384,44 @@ def summarize_run_turns(
     cost_1m = (
         round(((total_energy_j / 3_600_000.0) * (1_000_000.0 / energy_out_tok)) * cost_per_kwh, 4)
         if (total_energy_j and energy_out_tok > 0)
+        else None
+    )
+
+    # CPU package energy (Windows EMI RAPL) strictly over turns with cpu_energy_j and completion_tokens
+    cpu_energy_turns = [
+        t for t in turns
+        if t.get("cpu_energy_j") is not None and float(t["cpu_energy_j"]) > 0
+        and t.get("completion_tokens") is not None and int(t["completion_tokens"]) > 0
+    ]
+    total_cpu_energy_j = sum(float(t["cpu_energy_j"]) for t in cpu_energy_turns) if cpu_energy_turns else None
+    cpu_energy_out_tok = sum(int(t["completion_tokens"]) for t in cpu_energy_turns) if cpu_energy_turns else 0
+    cpu_tok_per_j = (
+        round(cpu_energy_out_tok / total_cpu_energy_j, 4)
+        if (total_cpu_energy_j and total_cpu_energy_j > 0)
+        else None
+    )
+
+    # Combined GPU + CPU package energy strictly over turns having BOTH counters and completion_tokens
+    combined_turns = [
+        t for t in turns
+        if t.get("gpu_energy_j") is not None and float(t["gpu_energy_j"]) > 0
+        and t.get("cpu_energy_j") is not None and float(t["cpu_energy_j"]) > 0
+        and t.get("completion_tokens") is not None and int(t["completion_tokens"]) > 0
+    ]
+    combined_energy_j = (
+        sum(float(t["gpu_energy_j"]) + float(t["cpu_energy_j"]) for t in combined_turns)
+        if combined_turns
+        else None
+    )
+    combined_out_tok = sum(int(t["completion_tokens"]) for t in combined_turns) if combined_turns else 0
+    combined_tok_per_j = (
+        round(combined_out_tok / combined_energy_j, 4)
+        if (combined_energy_j and combined_energy_j > 0)
+        else None
+    )
+    combined_cost_1m = (
+        round(((combined_energy_j / 3_600_000.0) * (1_000_000.0 / combined_out_tok)) * cost_per_kwh, 4)
+        if (combined_energy_j and combined_out_tok > 0)
         else None
     )
 
@@ -246,6 +446,27 @@ def summarize_run_turns(
     tool_graded = [t for t in turns if t.get("tool_parsed") is not None]
     tool_parsed = sum(1 for t in tool_graded if t.get("tool_parsed") is True)
 
+    # Finish reason / thinking truncation summary (backward-compatible when absent)
+    finish_reason_counts: dict[str, int] = {}
+    truncated_total = 0
+    truncated_count = 0
+    for t in turns:
+        fr = t.get("finish_reason")
+        if fr is not None and str(fr) != "":
+            fr_key = str(fr)
+            finish_reason_counts[fr_key] = finish_reason_counts.get(fr_key, 0) + 1
+        has_trunc_info = (t.get("truncated") is not None) or (fr is not None and str(fr) != "")
+        if has_trunc_info:
+            truncated_total += 1
+            if t.get("truncated") is True or fr == "length":
+                truncated_count += 1
+    truncated_pct = round((truncated_count / truncated_total) * 100.0, 1) if truncated_total > 0 else None
+
+    r_chars_vals = [int(t["reasoning_chars"]) for t in turns if t.get("reasoning_chars") is not None]
+    c_chars_vals = [int(t["content_chars"]) for t in turns if t.get("content_chars") is not None]
+    r_tok_vals = [int(t["reasoning_tokens"]) for t in turns if t.get("reasoning_tokens") is not None]
+    c_tok_vals = [int(t["content_tokens"]) for t in turns if t.get("content_tokens") is not None]
+
     gp = compute_goodput_and_output_tps(
         turns,
         slo_ttft_ms=float(prof["ttft_ms"]),
@@ -262,11 +483,22 @@ def summarize_run_turns(
     pre_s = sum(float(t["ttft_ms"]) / 1000.0 for t in turns if t.get("prompt_n") and t.get("ttft_ms") and float(t["ttft_ms"]) > 0)
     weighted_prefill_tps = round(pre_tok / pre_s, 2) if pre_s > 0 else (round(sum(prefills) / len(prefills), 2) if prefills else None)
 
+    # Check config homogeneity when turns explicitly carry engine/model/quant/kv metadata
+    distinct_sigs = sorted({
+        (str(t.get("engine") or ""), str(t.get("model") or ""), str(t.get("quant") or ""), str(t.get("kv") or ""))
+        for t in turns
+        if t.get("model")
+    })
+    homogeneous = len(distinct_sigs) <= 1
+
     return {
         "n_turns": len(turns),
+        "homogeneous": homogeneous,
+        "distinct_configs": [list(s) for s in distinct_sigs],
         "ttft": percentile_bundle(ttfts, digits=1),
         "itl": {**percentile_bundle(itl_vals, digits=2), "source": itl_source, "turn_count": len(turns)},
         "goodput": gp,
+        "slo_breakdown": gp["slo_breakdown"],
         "prefill_tps": weighted_prefill_tps,
         "decode_tps": weighted_decode_tps,
         "vram_peak_mb": round(max(vrams)) if vrams else None,
@@ -275,6 +507,13 @@ def summarize_run_turns(
         "energy_turns": len(energy_turns),
         "tokens_per_joule": tok_per_j,
         "cost_per_1m_usd": cost_1m,
+        "cpu_energy_j": round(total_cpu_energy_j, 2) if total_cpu_energy_j is not None else None,
+        "cpu_energy_turns": len(cpu_energy_turns),
+        "cpu_tokens_per_joule": cpu_tok_per_j,
+        "total_energy_j": round(combined_energy_j, 2) if combined_energy_j is not None else None,
+        "total_energy_turns": len(combined_turns),
+        "total_tokens_per_joule": combined_tok_per_j,
+        "total_cost_per_1m_usd": combined_cost_1m,
         "prefix_cache_hit_pct": prefix_hit_pct,
         "cache_tokens": cache_sum if has_cache_data else None,
         "prompt_eval_tokens": prompt_eval_sum if has_cache_data else None,
@@ -285,6 +524,14 @@ def summarize_run_turns(
         "tool_parsed_pct": round((tool_parsed / len(tool_graded)) * 100.0, 1) if tool_graded else None,
         "tool_parsed": tool_parsed,
         "tool_total": len(tool_graded),
+        "finish_reason_counts": finish_reason_counts,
+        "truncated_count": truncated_count,
+        "truncated_total": truncated_total,
+        "truncated_pct": truncated_pct,
+        "reasoning_chars_total": sum(r_chars_vals) if r_chars_vals else None,
+        "content_chars_total": sum(c_chars_vals) if c_chars_vals else None,
+        "reasoning_tokens_total": sum(r_tok_vals) if r_tok_vals else None,
+        "content_tokens_total": sum(c_tok_vals) if c_tok_vals else None,
     }
 
 
@@ -310,13 +557,22 @@ def compare_run_summaries(run_a: dict[str, Any], run_b: dict[str, Any]) -> dict[
             "improved": improved,
         }
 
+    fp_a = run_a.get("fingerprint") or {}
+    fp_b = run_b.get("fingerprint") or {}
+    mismatch_fields = [
+        k for k in ("engine", "model", "quant")
+        if fp_a.get(k) and fp_b.get(k) and fp_a.get(k) != fp_b.get(k)
+    ]
+
     return {
         "before_id": run_a.get("run_id"),
         "after_id": run_b.get("run_id"),
         "before_label": run_a.get("label") or run_a.get("run_id"),
         "after_label": run_b.get("label") or run_b.get("run_id"),
-        "before_fp": run_a.get("fingerprint", {}),
-        "after_fp": run_b.get("fingerprint", {}),
+        "before_fp": fp_a,
+        "after_fp": fp_b,
+        "mismatch_fields": mismatch_fields,
+        "cross_config_warning": bool(mismatch_fields),
         "metrics": [
             entry("TTFT P50", (sa.get("ttft") or {}).get("p50"), (sb.get("ttft") or {}).get("p50"), "ms", True),
             entry("TTFT P95", (sa.get("ttft") or {}).get("p95"), (sb.get("ttft") or {}).get("p95"), "ms", True),

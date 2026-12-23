@@ -143,4 +143,111 @@ def test_save_load_and_compare_runs(tmp_path: Path) -> None:
     assert by_label["TTFT P95"]["improved"] is True
     assert by_label["GPU energy"]["pct_change"] == -30.0
     assert by_label["GPU energy"]["improved"] is True
+    assert cmp["cross_config_warning"] is False
+    assert cmp["mismatch_fields"] == []
     assert rb["summary"]["prefix_cache_hit_pct"] == 50.0
+
+
+def test_slo_breakdown_and_tool_call_gap_flag() -> None:
+    turns = [
+        {"turn_id": "t0", "task_name": "ok", "completion_tokens": 50, "ttft_ms": 500.0, "itl_p95_ms": 80.0, "tpot_ms": 60.0, "busy_ms": 3500.0, "tool_calls": 0},
+        {"turn_id": "t1", "task_name": "cold", "completion_tokens": 20, "ttft_ms": 25000.0, "itl_p95_ms": 80.0, "tpot_ms": 60.0, "busy_ms": 26200.0, "tool_calls": 0},
+        {"turn_id": "t2", "task_name": "tool", "completion_tokens": 40, "ttft_ms": 400.0, "itl_p95_ms": 600.0, "tpot_ms": 70.0, "busy_ms": 3200.0, "tool_calls": 1},
+        {"turn_id": "t3", "task_name": "both", "completion_tokens": 30, "ttft_ms": 22000.0, "itl_p95_ms": 150.0, "tpot_ms": 110.0, "busy_ms": 25300.0, "tool_calls": 0},
+        {"turn_id": "t4", "task_name": "miss", "completion_tokens": 10, "ttft_ms": 500.0, "tpot_ms": 50.0, "busy_ms": None},
+    ]
+    res = mc.compute_goodput_and_output_tps(turns, slo_ttft_ms=20000.0, slo_itl_ms=100.0)
+    assert res["slo_pass"] == 1
+    assert res["slo_total"] == 4
+    assert res["slo_fail_ttft"] == 1
+    assert res["slo_fail_itl"] == 1
+    assert res["slo_fail_both"] == 1
+    assert res["slo_fail_missing"] == 1
+    bd = res["slo_breakdown"]
+    assert bd["pass"] == 1
+    assert bd["fail_ttft"] == 1
+    assert bd["fail_itl"] == 1
+    assert bd["fail_both"] == 1
+    assert bd["fail_missing"] == 1
+    assert bd["total_turns"] == 5
+    assert bd["itl_p95_fail_tpot_pass"] == 1
+    assert bd["tool_call_buffered_gap_count"] == 1
+    by_id = {f["turn_id"]: f for f in bd["turn_failures"]}
+    assert by_id["t1"]["failed_conditions"] == ["ttft"]
+    assert by_id["t2"]["failed_conditions"] == ["itl", "tool_call_buffered_gap"]
+    assert by_id["t2"]["tpot_pass_itl_p95_fail"] is True
+    assert by_id["t3"]["failed_conditions"] == ["ttft", "itl"]
+    assert by_id["t4"]["failed_conditions"] == ["missing_metrics"]
+    assert "busy_ms" in by_id["t4"]["missing_fields"]
+
+
+def test_cpu_and_combined_energy_and_finish_reason_summary() -> None:
+    turns = [
+        {
+            "completion_tokens": 100,
+            "ttft_ms": 500.0,
+            "tpot_ms": 50.0,
+            "busy_ms": 5500.0,
+            "gpu_energy_j": 200.0,
+            "cpu_energy_j": 50.0,
+            "finish_reason": "stop",
+            "reasoning_chars": 120,
+            "content_chars": 280,
+            "reasoning_tokens": 30,
+            "content_tokens": 70,
+            "truncated": False,
+        },
+        {
+            "completion_tokens": 50,
+            "ttft_ms": 500.0,
+            "tpot_ms": 50.0,
+            "busy_ms": 3000.0,
+            "gpu_energy_j": 100.0,
+            "cpu_energy_j": None,
+            "finish_reason": "length",
+            "reasoning_chars": 200,
+            "content_chars": 0,
+            "reasoning_tokens": 50,
+            "content_tokens": 0,
+            "truncated": True,
+        },
+    ]
+    s = mc.summarize_run_turns(turns)
+    # GPU-only matches both turns: 150 / 300 = 0.5 tok/J
+    assert s["gpu_energy_j"] == 300.0
+    assert s["energy_turns"] == 2
+    assert s["tokens_per_joule"] == pytest.approx(0.5, abs=1e-4)
+    # CPU-only matches ONLY turn 0: 100 / 50 = 2.0 tok/J
+    assert s["cpu_energy_j"] == 50.0
+    assert s["cpu_energy_turns"] == 1
+    assert s["cpu_tokens_per_joule"] == pytest.approx(2.0, abs=1e-4)
+    # Combined GPU+CPU matches ONLY turn 0: 100 / (200+50) = 0.4 tok/J
+    assert s["total_energy_j"] == 250.0
+    assert s["total_energy_turns"] == 1
+    assert s["total_tokens_per_joule"] == pytest.approx(0.4, abs=1e-4)
+    # Finish reason & truncation metrics
+    assert s["finish_reason_counts"] == {"stop": 1, "length": 1}
+    assert s["truncated_count"] == 1
+    assert s["truncated_total"] == 2
+    assert s["truncated_pct"] == 50.0
+    assert s["reasoning_chars_total"] == 320
+    assert s["content_chars_total"] == 280
+    assert s["reasoning_tokens_total"] == 80
+    assert s["content_tokens_total"] == 70
+
+
+def test_mixed_model_homogeneity_and_cross_compare_warning() -> None:
+    mixed_turns = [
+        {"engine": "llama.cpp", "model": "qwen3-0.6b", "quant": "Q4_K_M", "kv": "q8_0", "completion_tokens": 100, "ttft_ms": 28.4, "tpot_ms": 4.5, "busy_ms": 478.0},
+        {"engine": "llama.cpp", "model": "qwen4-35b-a3b", "quant": "AD-IQ4_XS", "kv": "q4_0", "completion_tokens": 100, "ttft_ms": 800.0, "tpot_ms": 100.0, "busy_ms": 10800.0},
+    ]
+    s = mc.summarize_run_turns(mixed_turns)
+    assert s["homogeneous"] is False
+    assert s["slo_breakdown"]["homogeneous"] is False
+    assert len(s["distinct_configs"]) == 2
+
+    ra = {"run_id": "r-q3", "fingerprint": {"engine": "llama_cpp", "model": "qwen3-0.6b", "quant": "Q4_K_M"}, "summary": {}}
+    rb = {"run_id": "r-q4", "fingerprint": {"engine": "llama_cpp", "model": "qwen4-35b-a3b", "quant": "AD-IQ4_XS"}, "summary": {}}
+    cmp = mc.compare_run_summaries(ra, rb)
+    assert cmp["cross_config_warning"] is True
+    assert set(cmp["mismatch_fields"]) == {"model", "quant"}

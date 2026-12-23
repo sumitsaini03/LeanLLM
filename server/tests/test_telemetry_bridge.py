@@ -531,3 +531,233 @@ def test_online_b13604_kv_na_and_aborted_not_preempted(tmp_path: Path) -> None:
     assert data["kpis"]["effective_batch_size"]["value"] == 1.0
     assert data["kpis"]["effective_batch_size"]["tag"] == "live"
     tb.STATE.aborted_total = 0
+
+
+def test_p1_mixed_csv_and_session_turns_never_mix_models(tmp_path: Path) -> None:
+    csv_file = tmp_path / "results.csv"
+    empty_runs = tmp_path / "runs"
+    empty_runs.mkdir()
+    tb.STATE.csv_path = csv_file
+    tb.STATE.runs_dir = empty_runs
+    tb.STATE.turns_jsonl_path = tmp_path / "turns_v2.jsonl"
+    tb.STATE.baselines_path = tmp_path / "baselines.json"
+    tb.STATE.active_run_id = None
+    tb.STATE.session_turns = []
+    tb.STATE.last_engine_metrics = {"status": "offline", "engine": "llama_cpp"}
+
+    # Older fast qwen3-0.6b rows + newer slow qwen4-35b-a3b rows
+    q3_rows = [
+        {"timestamp": f"2026-12-20T01:0{i}:00Z", "engine": "llama.cpp", "model": "qwen3-0.6b", "quant": "Q4_K_M", "kv": "q8_0", "ctx": 4096, "stream": "true", "ttft_ms": 28.4, "tpot_ms": 4.53, "prefill_tps": 900.0, "decode_tps": 220.5, "prompt_tokens": 64, "completion_tokens": 64, "tool_calls": 0, "vram_used_mb": 1200, "vram_total_mb": 6144, "gpu_util_pct": 50, "gpu_temp_c": 52.0, "ram_used_gb": 8.0, "source": "bench"}
+        for i in range(3)
+    ]
+    q4_rows = [
+        {"timestamp": f"2026-12-21T01:0{i}:00Z", "engine": "llama.cpp", "model": "qwen4-35b-a3b", "quant": "AD-IQ4_XS", "kv": "q4_0", "ctx": 32768, "stream": "true", "ttft_ms": 800.0, "tpot_ms": 100.0, "prefill_tps": 150.0, "decode_tps": 10.0, "prompt_tokens": 128, "completion_tokens": 32, "tool_calls": 0, "vram_used_mb": 4700, "vram_total_mb": 6144, "gpu_util_pct": 90, "gpu_temp_c": 66.0, "ram_used_gb": 19.0, "source": "bench"}
+        for i in range(2)
+    ]
+    for r in q3_rows + q4_rows:
+        tb.append_benchmark_row(r, csv_path=csv_file)
+
+    data = tb.compute_efficiency_kpis(slo_profile="35b_moe")
+    assert data["scope"]["is_legacy"] is True
+    assert data["scope"]["fingerprint"]["model"] == "qwen4-35b-a3b"
+    assert data["scope"]["excluded_rows"] == len(q3_rows)
+    assert data["kpis"]["goodput"]["value"] is None
+    assert data["kpis"]["goodput"]["tag"] == "na"
+    assert data["kpis"]["decode_tps"]["value"] == 10.0
+    assert data["kpis"]["p99_ttft_ms"]["n"] == len(q4_rows)
+    assert data["kpis"]["p99_ttft_ms"]["p50"] == 800.0
+    assert data["kpis"]["slo_attainment"]["n"] == len(q4_rows)
+    assert data["slo_breakdown"]["homogeneous"] is True
+
+    # Mixed STATE.session_turns with same engine="llama.cpp"
+    tb.STATE.session_turns = [
+        {"timestamp": "2026-12-21T02:00:00Z", "engine": "llama.cpp", "model": "qwen3-0.6b", "quant": "Q4_K_M", "kv": "q8_0", "ttft_ms": 28.4, "tpot_ms": 4.53, "itl_p95_ms": 5.0, "decode_tps": 220.5, "completion_tokens": 100, "busy_ms": 480.0, "gen_ms": 450.0},
+        {"timestamp": "2026-12-21T02:00:01Z", "engine": "llama.cpp", "model": "qwen3-0.6b", "quant": "Q4_K_M", "kv": "q8_0", "ttft_ms": 30.0, "tpot_ms": 4.53, "itl_p95_ms": 5.0, "decode_tps": 220.5, "completion_tokens": 100, "busy_ms": 483.0, "gen_ms": 453.0},
+        {"timestamp": "2026-12-21T02:01:00Z", "engine": "llama.cpp", "model": "qwen4-35b-a3b", "quant": "AD-IQ4_XS", "kv": "q4_0", "ttft_ms": 800.0, "tpot_ms": 100.0, "itl_p95_ms": 110.0, "decode_tps": 10.0, "completion_tokens": 50, "busy_ms": 5800.0, "gen_ms": 5000.0},
+    ]
+    scoped = tb._select_scoped_turns()
+    assert scoped["excluded_rows"] == 2
+    assert len(scoped["turns"]) == 1
+    assert scoped["fingerprint"]["model"] == "qwen4-35b-a3b"
+    sess_kpis = tb.compute_efficiency_kpis(slo_profile="35b_moe")
+    assert sess_kpis["kpis"]["p99_ttft_ms"]["n"] == 1
+    assert sess_kpis["kpis"]["p99_ttft_ms"]["p50"] == 800.0
+    assert sess_kpis["kpis"]["decode_tps"]["value"] == 10.0
+    assert sess_kpis["kpis"]["goodput"]["value"] == 0.0
+    assert sess_kpis["slo_breakdown"]["fail_itl"] == 1
+    tb.STATE.session_turns = []
+
+
+def test_pdh_cpu_energy_delta_and_blocked_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exact verified unit: 1 pWh = 3.6e-9 J; 1,940,575,000 pWh over 501 ms = 6.9861 J, 13.94 W
+    e_j, avg_w = tb._PdhCpuEnergyCounter.compute_delta((677_624_588_375_000, 472_138_879), (677_626_528_950_000, 472_139_380))
+    assert e_j == pytest.approx(6.9861, abs=0.001)
+    assert avg_w == pytest.approx(13.94, abs=0.05)
+    # Reject counter wraparound or zero dt
+    assert tb._PdhCpuEnergyCounter.compute_delta((1000, 100), (500, 200)) == (None, None)
+    assert tb._PdhCpuEnergyCounter.compute_delta((1000, 100), (2000, 100)) == (None, None)
+
+    # Blocked CPU power status surfaces clearly in /api/kpis while GPU-only scope stays intact
+    fake_meter = MagicMock()
+    fake_meter.status_info.return_value = {
+        "cpu_power_status": "blocked",
+        "cpu_power_source": None,
+        "cpu_power_reason": "RAPL counter unavailable",
+    }
+    monkeypatch.setattr(tb, "_get_cpu_energy_meter", lambda: fake_meter)
+    monkeypatch.setattr(tb.SAMPLER, "latest", lambda: {"cpu_power_status": "blocked", "cpu_power_source": None, "cpu_power_reason": "RAPL counter unavailable", "cpu_power_w": None, "timestamp": "2026-12-23T00:00:00Z"})
+    tb.STATE.runs_dir = tmp_path / "runs"
+    tb.STATE.csv_path = tmp_path / "results.csv"
+    tb.STATE.session_turns = []
+    tb.STATE.active_run_id = None
+    data = tb.compute_efficiency_kpis()
+    assert data["cpu_power_status"] == "blocked"
+    assert data["cpu_power_reason"] == "RAPL counter unavailable"
+    assert data["kpis"]["tokens_per_joule"]["scope"] == "GPU only"
+    assert data["kpis"]["cost_per_1m_tokens"]["scope"] == "GPU only"
+
+
+def test_proxy_captures_finish_reason_reasoning_truncation_and_tool_tokens(tmp_path: Path) -> None:
+    class _ThinkingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length))
+            mode = req.get("messages", [{}])[0].get("content", "")
+            if req.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if mode == "trunc":
+                    events = [
+                        {"choices": [{"index": 0, "delta": {"reasoning_content": "step one thinking "}}]},
+                        {"choices": [{"index": 0, "delta": {"reasoning_content": "cut off"}, "finish_reason": "length"}], "usage": {"prompt_tokens": 10, "completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 32}}},
+                    ]
+                elif mode == "inline_think":
+                    events = [
+                        {"choices": [{"index": 0, "delta": {"content": "<thi"}}]},
+                        {"choices": [{"index": 0, "delta": {"content": "nk>plan</thi"}}]},
+                        {"choices": [{"index": 0, "delta": {"content": "nk>done"}, "finish_reason": "stop"}], "timings": {"prompt_n": 15, "cache_n": 5, "predicted_n": 9}},
+                    ]
+                else:
+                    # tool_calls without usage -> must count tool_calls delta chunks AND prompt_n+cache_n
+                    events = [
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "record", "arguments": "{\"a\":"}}]}}]},
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "timings": {"prompt_n": 20, "cache_n": 10}},
+                    ]
+                for evt in events:
+                    self.wfile.write(f"data: {json.dumps(evt)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            else:
+                payload = {
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "reasoning_content": "deep thought", "content": ""},
+                        "finish_reason": "length",
+                    }],
+                    "usage": {"completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 32}},
+                    "timings": {"prompt_n": 12, "cache_n": 8},
+                }
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ThinkingHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        tb.STATE.csv_path = tmp_path / "results.csv"
+        tb.STATE.runs_dir = tmp_path / "runs"
+        tb.STATE.turns_jsonl_path = tmp_path / "turns_v2.jsonl"
+        tb.STATE.active_run_id = None
+        tb.STATE.session_turns = []
+        tb.STATE.active_engine = "llama_cpp"
+        tb.STATE.engine_urls = {"llama_cpp": f"http://127.0.0.1:{port}", "strata": f"http://127.0.0.1:{port}"}
+        client = TestClient(tb.app)
+
+        with client.stream("POST", "/v1/chat/completions", json={"model": "qwen4", "stream": True, "messages": [{"role": "user", "content": "trunc"}]}) as r:
+            assert r.status_code == 200
+            _ = "".join(r.iter_text())
+        with client.stream("POST", "/v1/chat/completions", json={"model": "qwen4", "stream": True, "messages": [{"role": "user", "content": "inline_think"}]}) as r:
+            assert r.status_code == 200
+            _ = "".join(r.iter_text())
+        with client.stream("POST", "/v1/chat/completions", json={"model": "qwen4", "stream": True, "messages": [{"role": "user", "content": "tc"}]}) as r:
+            assert r.status_code == 200
+            _ = "".join(r.iter_text())
+        r_ns = client.post("/v1/chat/completions", json={"model": "qwen4", "stream": False, "messages": [{"role": "user", "content": "trunc_ns"}]})
+        assert r_ns.status_code == 200
+
+        turns = tb.STATE.session_turns
+        assert len(turns) == 4
+        t_trunc, t_inline, t_tc, t_ns = turns
+        assert t_trunc["finish_reason"] == "length"
+        assert t_trunc["truncated"] is True
+        assert t_trunc["empty_content_with_reasoning"] is True
+        assert t_trunc["reasoning_chars"] == len("step one thinking cut off")
+        assert t_trunc["content_chars"] == 0
+        assert t_trunc["reasoning_tokens"] == 32
+        assert t_trunc["content_tokens"] == 0
+
+        assert t_inline["finish_reason"] == "stop"
+        assert t_inline["truncated"] is False
+        assert t_inline["reasoning_chars"] == len("plan")
+        assert t_inline["content_chars"] == len("done")
+        assert t_inline["prompt_tokens"] == 20
+        assert t_inline["completion_tokens"] == 9  # from timings.predicted_n
+
+        assert t_tc["finish_reason"] == "tool_calls"
+        assert t_tc["truncated"] is False
+        assert t_tc["prompt_tokens"] == 30  # prompt_n + cache_n fallback
+        assert t_tc["completion_tokens"] == 2  # tool_calls delta chunks counted!
+        assert t_tc["tool_parsed"] is True
+
+        assert t_ns["finish_reason"] == "length"
+        assert t_ns["truncated"] is True
+        assert t_ns["empty_content_with_reasoning"] is True
+        assert t_ns["reasoning_chars"] == len("deep thought")
+        assert t_ns["content_chars"] == 0
+        assert t_ns["reasoning_tokens"] == 32
+        assert t_ns["content_tokens"] == 0
+        assert t_ns["prompt_tokens"] == 20
+        tb.STATE.session_turns = []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_api_runs_recomputes_slo_breakdown_for_legacy_cached_summary(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    run_id = "20261222T000000Z-old"
+    rec = {
+        "run_id": run_id,
+        "label": "old-run",
+        "status": "finished",
+        "fingerprint": {"engine": "llama_cpp", "model": "qwen4-35b-a3b"},
+        "turns": [
+            {"turn_id": "t1", "completion_tokens": 20, "ttft_ms": 500.0, "itl_p95_ms": 150.0, "tpot_ms": 70.0, "busy_ms": 2000.0, "tool_calls": 1},
+            {"turn_id": "t2", "completion_tokens": 20, "ttft_ms": 25000.0, "itl_p95_ms": 80.0, "tpot_ms": 60.0, "busy_ms": 26500.0, "tool_calls": 0},
+        ],
+        "summary": {"n_turns": 2},  # deliberately missing slo_breakdown
+    }
+    raw_before = json.dumps(rec, indent=2)
+    (runs_dir / f"{run_id}.json").write_text(raw_before, encoding="utf-8")
+    tb.STATE.runs_dir = runs_dir
+    tb.STATE.slo_profile = "35b_moe"
+    client = TestClient(tb.app)
+    resp = client.get("/api/runs").json()
+    run_entry = resp["runs"][0]
+    assert run_entry["slo_breakdown"]["fail_itl"] == 1
+    assert run_entry["slo_breakdown"]["fail_ttft"] == 1
+    assert run_entry["slo_breakdown"]["tool_call_buffered_gap_count"] == 1
+    # Must NOT mutate the historical JSON file on disk
+    assert (runs_dir / f"{run_id}.json").read_text(encoding="utf-8") == raw_before
