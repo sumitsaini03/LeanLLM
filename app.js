@@ -1972,8 +1972,8 @@ hf download ${model.repo}${cont}
     /* Forward-compatible P13 SLO breakdown & P11 CPU power status notes */
     const sloBreak = payload.slo_breakdown || (map.slo_attainment && map.slo_attainment.slo_breakdown) || null;
     if (sloBreak && typeof sloBreak === 'object') {
-      const ttftFail = Number(sloBreak.slo_fail_ttft ?? sloBreak.fail_ttft_only ?? 0);
-      const itlFail = Number(sloBreak.slo_fail_itl ?? sloBreak.fail_itl_only ?? 0);
+      const ttftFail = Number(sloBreak.slo_fail_ttft ?? sloBreak.fail_ttft ?? sloBreak.fail_ttft_only ?? 0);
+      const itlFail = Number(sloBreak.slo_fail_itl ?? sloBreak.fail_itl ?? sloBreak.fail_itl_only ?? 0);
       const bothFail = Number(sloBreak.slo_fail_both ?? sloBreak.fail_both ?? 0);
       const missFail = Number(sloBreak.slo_fail_missing ?? sloBreak.fail_missing ?? 0);
       const parts = [];
