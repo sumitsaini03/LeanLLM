@@ -496,3 +496,75 @@ def test_summarize_heartbeats_uses_event_counts() -> None:
     assert summary["restarts_succeeded"] == 2
     assert summary["restarts_failed"] == 1
     assert summary["health_ok"] == 1
+
+
+def test_monitor_loop_restart_does_not_reset_soak_duration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log_path = tmp_path / "soak_timer.jsonl"
+    clock = [0.0]
+    seen_started_mono: list[float] = []
+    restart_calls = [0]
+
+    class NoopReader:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eg, "GpuTelemetryReader", NoopReader)
+    monkeypatch.setattr(eg, "PdhPageFaultReader", NoopReader)
+    monkeypatch.setattr(eg.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(eg.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    # Simulate process dying at t=90s inside a 100s soak; restart succeeds at t=90s.
+    def fake_sample(**_kw: Any) -> dict[str, Any]:
+        alive = clock[0] != 90.0
+        return {
+            "ts_utc": "2026-12-23T00:00:00Z",
+            "mono_s": clock[0],
+            "server_pid": 100 if restart_calls[0] == 0 else 200,
+            "server_alive": alive,
+            "vram_used_mb": 4000.0,
+            "health": {"ok": alive, "loading": False, "status_code": 200 if alive else None, "latency_ms": 10.0, "body_status": "ok" if alive else None, "error": None if alive else "dead", "url": "http://127.0.0.1:8080/health"},
+        }
+
+    orig_eval = eg.HangDetector.evaluate
+
+    def spy_eval(self: eg.HangDetector, **kw: Any) -> eg.HangStatus:
+        seen_started_mono.append(kw["started_mono"])
+        return orig_eval(self, **kw)
+
+    class FakeRestartMgr:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def restart(self, _proc: Any, *, reason: str) -> tuple[eg.RestartResult, Any]:
+            restart_calls[0] += 1
+            return eg.RestartResult(True, reason, 1, new_pid=200), object()
+
+    monkeypatch.setattr(eg, "collect_heartbeat_sample", fake_sample)
+    monkeypatch.setattr(eg.HangDetector, "evaluate", spy_eval)
+    monkeypatch.setattr(eg, "BoundedRestartManager", FakeRestartMgr)
+
+    rc = eg._run_monitor_loop(
+        mode="watch",
+        log_jsonl=str(log_path),
+        health_url="http://127.0.0.1:8080/health",
+        pid=100,
+        interval_s=10.0,
+        duration_s=100.0,
+        max_samples=None,
+        health_timeout_s=1.0,
+        max_consecutive_failures=3,
+        max_health_latency_ms=15000.0,
+        startup_grace_s=30.0,
+        stall_timeout_s=None,
+        allow_restart=True,
+        restart_cmd=["mock-llama-server"],
+        max_restarts=2,
+        pin_path=None,
+    )
+    assert rc == eg.EXIT_PASS
+    assert restart_calls[0] == 1
+    # Loop MUST stop at t=100s (NOT t=190s after restart reset)!
+    assert clock[0] == 100.0
+    # First ticks used initial proc_started_mono=0.0; post-restart tick used 90.0.
+    assert seen_started_mono[0] == 0.0
+    assert seen_started_mono[-1] == 90.0

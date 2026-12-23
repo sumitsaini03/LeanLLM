@@ -846,7 +846,8 @@ def _run_monitor_loop(
     )
     current_proc: Any = None
     managed_pid = pid
-    started_mono = time.monotonic()
+    loop_started_mono = time.monotonic()
+    proc_started_mono = loop_started_mono
     exit_code = EXIT_PASS
 
     try:
@@ -888,7 +889,7 @@ def _run_monitor_loop(
                     hr = HealthResult(**sample["health"]) if isinstance(sample.get("health"), dict) else None
                     hang = detector.evaluate(
                         now_mono=time.monotonic(),
-                        started_mono=started_mono,
+                        started_mono=proc_started_mono,
                         process_alive=sample.get("server_alive"),
                         health=hr,
                     )
@@ -902,7 +903,7 @@ def _run_monitor_loop(
                             res, current_proc = restart_mgr.restart(proc_to_stop, reason=hang.reason)
                             if res.succeeded:
                                 managed_pid = res.new_pid
-                                started_mono = time.monotonic()
+                                proc_started_mono = time.monotonic()
                                 detector.reset()
                             else:
                                 exit_code = EXIT_REFUSED
@@ -913,7 +914,7 @@ def _run_monitor_loop(
 
                 if max_samples is not None and len(samples) >= max_samples:
                     break
-                if duration_s is not None and (time.monotonic() - started_mono) >= duration_s:
+                if duration_s is not None and (time.monotonic() - loop_started_mono) >= duration_s:
                     break
                 time.sleep(max(0.05, interval_s))
 
