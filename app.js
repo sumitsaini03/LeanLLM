@@ -15,31 +15,40 @@
     'AD-IQ2_XS': 'fastest'
   };
 
+  /* Quant profiles anchored to measured RTX 3050 6 GB AD-IQ4_XS runs;
+     other quants are scaled estimates until measured directly. */
   const QUANT_PROFILES = {
-    'AD-IQ4_XS': { diskGb: 35.4, ramGb: 13.8, gpuBaseMb: 2180, decodeMult: 1.00, prefillMult: 1.00 },
-    'AD-IQ3_S':  { diskGb: 29.8, ramGb: 11.4, gpuBaseMb: 1960, decodeMult: 0.86, prefillMult: 0.82 },
-    'AD-Q4_K_M': { diskGb: 39.2, ramGb: 16.2, gpuBaseMb: 2420, decodeMult: 0.94, prefillMult: 0.96 },
-    'AD-IQ2_XS': { diskGb: 23.1, ramGb: 9.2,  gpuBaseMb: 1720, decodeMult: 1.12, prefillMult: 1.08 }
+    'AD-IQ4_XS': { diskGb: 35.4, ramGb: 18.2, gpuBaseMb: 1920, decodeMult: 1.00, prefillMult: 1.00 },
+    'AD-IQ3_S':  { diskGb: 29.8, ramGb: 15.8, gpuBaseMb: 1740, decodeMult: 0.90, prefillMult: 0.88 },
+    'AD-Q4_K_M': { diskGb: 39.2, ramGb: 19.4, gpuBaseMb: 2180, decodeMult: 0.94, prefillMult: 0.96 },
+    'AD-IQ2_XS': { diskGb: 23.1, ramGb: 13.0, gpuBaseMb: 1540, decodeMult: 1.12, prefillMult: 1.08 }
   };
 
+  /* Calibrated to measured RTX 3050 6 GB Qwen4-35B-A3B AD-IQ4_XS runs:
+     - llama.cpp b13604 (benchmarks/runs/20261222T152634Z-p2-base-ub512-cmoe-t4.json:
+       9.71 tok/s decode, 120.45 tok/s prefill, 3,979 MiB peak, 23.49 GiB RAM;
+       20261222T150713Z-p2-ub-2048.json: 11.30 tok/s decode, 188.73 tok/s prefill,
+       4,698 MiB peak, 23.61 GiB RAM)
+     - Strata CUDA + PLE (benchmarks/eval_runs.jsonl rows 7-8:
+       6.1-6.5 tok/s decode, 288.1 tok/s 1K prefill, 5,441-5,770 MiB peak, 23.44 GiB RAM) */
   const ENGINE_PROFILES = {
     llama_cpp: {
       id: 'llama_cpp',
       name: 'llama.cpp CUDA',
       port: 8080,
-      baseDecodeTps: 42.5,
-      basePrefillTps: 310.0,
-      pleLatencyMs: 0.85,
-      vramOverheadMb: 420
+      baseDecodeTps: 10.3,
+      basePrefillTps: 118.0,
+      overheadMs: 51,
+      vramOverheadMb: 350
     },
     strata: {
       id: 'strata',
       name: 'Strata CUDA + PLE',
       port: 8095,
-      baseDecodeTps: 54.0,
-      basePrefillTps: 275.0,
-      pleLatencyMs: 0.25,
-      vramOverheadMb: 340
+      baseDecodeTps: 6.7,
+      basePrefillTps: 300.0,
+      overheadMs: 15,
+      vramOverheadMb: 1850
     }
   };
 
@@ -53,16 +62,17 @@
       supportsRepairLora: true,
       isCustom: false,
       kvKbPerTokF16: 25.0,
-      specSummary: 'Active profile: 35B total / 3.8B active MoE, 10 attention layers (3:1 hybrid). Uses lazy mmap streaming so disk size can exceed host RAM.',
+      specSummary: 'Active profile: 35B total / 3.8B active MoE, 10 attention layers (3:1 hybrid). AD-IQ4_XS is calibrated to measured RTX 3050 6 GB runs (llama.cpp b13604 & Strata); other quants are scaled estimates.',
       quants: QUANT_PROFILES
     }
   ];
 
+  /* Calibrated baseline estimates at ctx=32768, -ub 512 (never loaded by default; explicit opt-in via Load sample estimates) */
   const DEFAULT_SAMPLE_RUNS = [
-    { id: 'smp-1', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'f16', ctx: 8192, decode: 43.4, prefill: 335.0, ttft: 433, vram: 4417, sourceType: 'sample', sourceLabel: 'Sample', note: '' },
-    { id: 'smp-2', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 40.0, prefill: 335.0, ttft: 433, vram: 4697, sourceType: 'sample', sourceLabel: 'Sample', note: '' },
-    { id: 'smp-3', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q4_0', ctx: 65536, decode: 36.8, prefill: 335.0, ttft: 433, vram: 4857, sourceType: 'sample', sourceLabel: 'Sample', note: '' },
-    { id: 'smp-4', engine: 'Strata CUDA + PLE', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 50.8, prefill: 297.0, ttft: 446, vram: 4617, sourceType: 'sample', sourceLabel: 'Sample', note: '' }
+    { id: 'smp-1', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'f16', ctx: 32768, decode: 10.2, prefill: 118.0, ttft: 1136, vram: 4582, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (-ub 512), not a measured run' },
+    { id: 'smp-2', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 9.9, prefill: 118.0, ttft: 1136, vram: 4262, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (-ub 512), not a measured run' },
+    { id: 'smp-3', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q4_0', ctx: 32768, decode: 9.7, prefill: 118.0, ttft: 1136, vram: 4102, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (-ub 512), not a measured run' },
+    { id: 'smp-4', engine: 'Strata CUDA + PLE', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 6.1, prefill: 285.0, ttft: 464, vram: 5667, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (Strata direct), not a measured run' }
   ];
 
   const STORAGE_KEY_RUNS = 'leanllm-runs-v1';
@@ -100,7 +110,7 @@
     modelId: initialModelId,
     engine: savedCfg.engine === 'strata' ? 'strata' : 'llama_cpp',
     quant: Object.hasOwn(QUANT_PROFILES, savedCfg.quant) ? savedCfg.quant : 'AD-IQ4_XS',
-    kvType: Object.hasOwn(KV_MULT, savedCfg.kvType) ? savedCfg.kvType : 'q8_0',
+    kvType: Object.hasOwn(KV_MULT, savedCfg.kvType) ? savedCfg.kvType : 'q4_0',
     ctxSize: CTX_STEPS.includes(savedCfg.ctxSize) ? savedCfg.ctxSize : 32768,
     vramCapMb: [4096, 6144, 8192].includes(savedCfg.vramCapMb) ? savedCfg.vramCapMb : 6144,
     repairLora: typeof savedCfg.repairLora === 'boolean' ? savedCfg.repairLora : true,
@@ -108,14 +118,14 @@
     temp: Number.isFinite(savedCfg.temp) ? savedCfg.temp : 1.0,
     topP: Number.isFinite(savedCfg.topP) ? savedCfg.topP : 0.95,
     topK: Number.isFinite(savedCfg.topK) ? savedCfg.topK : 20,
-    ubatch: Number.isFinite(savedCfg.ubatch) ? savedCfg.ubatch : 1024,
+    ubatch: Number.isFinite(savedCfg.ubatch) ? savedCfg.ubatch : 2048,
     presencePenalty: Number.isFinite(savedCfg.presencePenalty) ? savedCfg.presencePenalty : 0.0,
     shellMode: savedCfg.shellMode === 'bash' ? 'bash' : 'ps',
     chartMetric: 'decode',
-    runFilter: 'all',
+    runFilter: 'measured',
     sortCol: 3,
     sortDir: 'descending',
-    runs: Array.isArray(storedRuns) ? storedRuns : DEFAULT_SAMPLE_RUNS.map((r) => ({ ...r }))
+    runs: Array.isArray(storedRuns) ? storedRuns : []
   };
 
   function persistConfig() {
@@ -176,7 +186,6 @@
 
     const toast = document.createElement('div');
     toast.className = 'toast-item' + (tone === 'error' ? ' toast-error' : '');
-    toast.setAttribute('popover', 'manual');
 
     const textSpan = document.createElement('span');
     textSpan.textContent = message;
@@ -216,7 +225,11 @@
     toast.append(textSpan, actions);
     region.appendChild(toast);
 
-    try { toast.showPopover?.(); } catch { /* fallback remains in fixed region */ }
+    try {
+      if (typeof region.showPopover === 'function' && !region.matches?.(':popover-open')) {
+        region.showPopover();
+      }
+    } catch { /* fallback remains in fixed region */ }
 
     const announcement = typeof onUndo === 'function' ? `${message} Actions available` : message;
     if (typeof document.ariaNotify === 'function') {
@@ -240,8 +253,11 @@
   }
 
   function dismissToast(toast) {
-    try { toast.hidePopover?.(); } catch { /* ignore */ }
+    const region = toast.parentElement;
     toast.remove();
+    if (region && region.id === 'toast-region' && region.children.length === 0) {
+      try { region.hidePopover?.(); } catch { /* ignore */ }
+    }
   }
 
   /* -------------------- CALCULATION ENGINE -------------------- */
@@ -249,10 +265,11 @@
     const eng = ENGINE_PROFILES[engineId] || ENGINE_PROFILES.llama_cpp;
     const q = (model.quants && model.quants[quantName]) || model.quants[Object.keys(model.quants)[0]] || QUANT_PROFILES['AD-IQ4_XS'];
     const kvKbPerTok = model.kvKbPerTokF16 * KV_MULT[kvType];
+    const effectiveUb = engineId === 'strata' ? 512 : state.ubatch;
     const kvMb = Math.round((ctxSize * kvKbPerTok) / 1024);
-    const computeBufMb = Math.round(320 + (state.ubatch / 2048) * 340);
+    const computeBufMb = Math.round(160 + (effectiveUb / 2048) * 900);
     const osMb = BASELINE_OS_RESERVE_MB;
-    const loraMb = model.supportsRepairLora && state.repairLora ? 95 : 0;
+    const loraMb = engineId === 'llama_cpp' && model.supportsRepairLora && state.repairLora ? 95 : 0;
     const gpuWeightsMb = Math.round(q.gpuBaseMb + eng.vramOverheadMb + loraMb);
     const totalVramMb = gpuWeightsMb + kvMb + computeBufMb + osMb;
     const freeMb = state.vramCapMb - totalVramMb;
@@ -262,20 +279,22 @@
       ? 'oom'
       : (totalVramMb > safeCeilingMb ? 'tight' : 'safe');
 
-    const kvSpeedFactor = kvType === 'f16' ? 1.02 : (kvType === 'q8_0' ? 0.98 : 0.94);
+    const kvSpeedFactor = kvType === 'f16' ? 1.03 : (kvType === 'q8_0' ? 1.00 : 0.98);
     const ctxPenalty = ctxSize >= 65536 ? 0.92 : (ctxSize >= 32768 ? 0.96 : 1.0);
-    const oomPenalty = status === 'oom' ? 0.28 : (status === 'tight' ? 0.85 : 1.0);
+    const oomPenalty = status === 'oom' ? 0.28 : (status === 'tight' ? 0.95 : 1.0);
+    const ubDecodeFactor = engineId === 'strata' ? 1.0 : (0.94 + 0.06 * (effectiveUb / 512));
+    const ubPrefillFactor = engineId === 'strata' ? 1.0 : (0.81 + 0.19 * (effectiveUb / 512));
 
     const baseDecode = model.baseDecodeTps || eng.baseDecodeTps;
     const basePrefill = model.basePrefillTps || eng.basePrefillTps;
-    const engDecodeRatio = model.baseDecodeTps ? (engineId === 'strata' ? 1.18 : 1.0) : 1.0;
-    const engPrefillRatio = model.basePrefillTps ? (engineId === 'strata' ? 0.90 : 1.0) : 1.0;
+    const engDecodeRatio = model.baseDecodeTps ? (engineId === 'strata' ? 0.64 : 1.0) : 1.0;
+    const engPrefillRatio = model.basePrefillTps ? (engineId === 'strata' ? 1.55 : 1.0) : 1.0;
 
-    const decodeTps = Math.max(2.0, +(baseDecode * engDecodeRatio * q.decodeMult * kvSpeedFactor * ctxPenalty * oomPenalty).toFixed(1));
-    const prefillTps = Math.max(20.0, +(basePrefill * engPrefillRatio * q.prefillMult * (state.ubatch >= 1024 ? 1.08 : 0.94) * oomPenalty).toFixed(1));
-    const ttftMs = Math.round((128000 / Math.max(prefillTps, 1)) + (eng.pleLatencyMs * 60));
+    const decodeTps = Math.max(2.0, +(baseDecode * engDecodeRatio * q.decodeMult * kvSpeedFactor * ctxPenalty * ubDecodeFactor * oomPenalty).toFixed(1));
+    const prefillTps = Math.max(20.0, +(basePrefill * engPrefillRatio * q.prefillMult * ubPrefillFactor * oomPenalty).toFixed(1));
+    const ttftMs = Math.round((128000 / Math.max(prefillTps, 1)) + eng.overheadMs);
     const tpotMs = +(1000 / Math.max(decodeTps, 0.1)).toFixed(1);
-    const ramGb = +(q.ramGb + 4.8 + (ctxSize >= 65536 ? 1.2 : 0.4)).toFixed(1);
+    const ramGb = +(q.ramGb + 4.8 + (ctxSize >= 65536 ? 1.2 : (ctxSize >= 32768 ? 0.4 : 0.0))).toFixed(1);
 
     return {
       gpuWeightsMb,
@@ -290,7 +309,7 @@
       ttftMs,
       tpotMs,
       ramGb,
-      pleMs: eng.pleLatencyMs
+      overheadMs: eng.overheadMs
     };
   }
 
@@ -416,7 +435,7 @@
     s1.textContent = 'Est.';
     const s2 = document.createElement('strong');
     s2.textContent = 'Sample';
-    el.append(s1, document.createTextNode(' or '), s2, document.createTextNode(' are modeled until real runs are imported.'));
+    el.append(s1, document.createTextNode(' or '), s2, document.createTextNode(' are calibrated estimates (cold page-cache prefill can dip ~20–30%).'));
   }
 
   function renderHeroAndBudget() {
@@ -426,7 +445,7 @@
 
     renderQuantSubtitles(model);
 
-    const profileKind = model.isCustom ? 'Custom profile' : 'Sample profile';
+    const profileKind = model.isCustom ? 'Custom profile' : 'Calibrated profile';
     const envLabel = cap === 6144 ? 'RTX 3050 6 GB baseline' : `${Math.round(cap / 1024)} GB modeled envelope`;
     $('hero-model-meta').textContent = `${model.repo} \u00b7 ${profileKind} \u00b7 ${envLabel}`;
 
@@ -536,9 +555,13 @@
     $('kpi-decode').textContent = m.decodeTps.toFixed(1);
     $('kpi-tpot').textContent = `TPOT ${m.tpotMs.toFixed(1)}\u00A0ms/tok`;
     $('kpi-prefill').textContent = m.prefillTps.toFixed(0);
-    $('kpi-prefill-note').textContent = cap === 6144 ? 'Tensor Cores (sm_86)' : `Envelope ${Math.round(cap / 1024)}\u00A0GB`;
+    $('kpi-prefill-note').textContent = cap === 6144
+      ? (state.engine === 'strata' ? 'Strata direct/mmap (sm_86)' : 'llama.cpp b13604 (sm_86)')
+      : `Envelope ${Math.round(cap / 1024)}\u00A0GB`;
     $('kpi-ttft').textContent = fmtInt(m.ttftMs);
-    $('kpi-ple').textContent = state.engine === 'strata' ? `PLE mmap ${m.pleMs}\u00A0ms` : `Standard mmap ${m.pleMs}\u00A0ms`;
+    $('kpi-ple').textContent = state.engine === 'strata'
+      ? `Cold 128-tok (overhead ~${m.overheadMs}\u00A0ms)`
+      : `Cold 128-tok (-ub ${state.ubatch})`;
 
     const ramValEl = $('kpi-ram');
     ramValEl.textContent = m.ramGb.toFixed(1);
@@ -684,9 +707,13 @@ hf download ${model.repo}${cont}
 
     const measuredCount = state.runs.filter((r) => r.sourceType === 'measured' || r.sourceType === 'partial').length;
     const sampleCount = state.runs.length - measuredCount;
-    $('runs-summary').textContent = state.runs.length === 0
-      ? 'No runs recorded yet'
-      : `${measuredCount} measured, ${sampleCount} sample estimate${sampleCount === 1 ? '' : 's'}`;
+    if (state.runs.length === 0) {
+      $('runs-summary').textContent = 'No measured runs recorded yet';
+    } else if (state.runFilter === 'measured' && sampleCount > 0) {
+      $('runs-summary').textContent = `${measuredCount} measured (${sampleCount} sample estimate${sampleCount === 1 ? '' : 's'} hidden)`;
+    } else {
+      $('runs-summary').textContent = `${measuredCount} measured, ${sampleCount} sample estimate${sampleCount === 1 ? '' : 's'}`;
+    }
 
     const hasRuns = state.runs.length > 0;
     $('btn-export-csv').disabled = !hasRuns;
@@ -696,16 +723,26 @@ hf download ${model.repo}${cont}
     if (list.length === 0) {
       wrapper.hidden = true;
       empty.hidden = false;
+      const restoreBtn = $('btn-empty-restore');
       if (!hasRuns) {
-        $('empty-title').textContent = 'No benchmark runs stored yet';
-        $('empty-desc').innerHTML = 'Import a <code>llama-server</code> timings JSON, Prometheus <code>/metrics</code> snippet, or CSV file to track real measurements on this GPU.';
-        $('btn-empty-restore').hidden = false;
+        $('empty-title').textContent = 'No measured benchmark runs yet';
+        $('empty-desc').innerHTML = 'Import a <code>llama-server</code> timings JSON, Prometheus <code>/metrics</code> snippet, or CSV file, or load 4 calibrated sample estimates (labeled <code>Sample</code>).';
+        restoreBtn.textContent = 'Load sample estimates';
+        restoreBtn.hidden = false;
+      } else if (state.runFilter === 'measured') {
+        $('empty-title').textContent = 'No measured runs yet';
+        $('empty-desc').textContent = `${sampleCount} sample estimate${sampleCount === 1 ? ' is' : 's are'} hidden by default. Import a real run, or opt in to inspect calibrated sample baselines.`;
+        restoreBtn.textContent = 'Show sample estimates';
+        restoreBtn.hidden = false;
+      } else if (state.runFilter === 'sample') {
+        $('empty-title').textContent = 'No sample estimates loaded';
+        $('empty-desc').textContent = 'Load the 4 calibrated sample estimates, or switch to Measured to inspect imported runs.';
+        restoreBtn.textContent = 'Load sample estimates';
+        restoreBtn.hidden = false;
       } else {
         $('empty-title').textContent = `No ${state.runFilter} runs match this filter`;
-        $('empty-desc').textContent = state.runFilter === 'measured'
-          ? 'Switch to All to view sample baseline estimates, or import a real benchmark run.'
-          : 'Switch to All to inspect your measured runs.';
-        $('btn-empty-restore').hidden = true;
+        $('empty-desc').textContent = 'Switch to Measured or All to inspect available runs.';
+        restoreBtn.hidden = true;
       }
       return;
     }
@@ -1334,7 +1371,7 @@ hf download ${model.repo}${cont}
     $('btn-reset-config').addEventListener('click', () => {
       state.engine = 'llama_cpp';
       state.quant = 'AD-IQ4_XS';
-      state.kvType = 'q8_0';
+      state.kvType = 'q4_0';
       state.ctxSize = 32768;
       state.vramCapMb = 6144;
       state.repairLora = true;
@@ -1342,12 +1379,12 @@ hf download ${model.repo}${cont}
       state.temp = 1.0;
       state.topP = 0.95;
       state.topK = 20;
-      state.ubatch = 1024;
+      state.ubatch = 2048;
       state.presencePenalty = 0.0;
       applyHydratedControls();
       persistConfig();
       refreshAll();
-      showToast('Configuration reset to defaults');
+      showToast('Configuration reset to P2 calibrated defaults (-ub 2048, q4_0 KV)');
     });
 
     /* Comparison metric button group (aria-pressed) */
@@ -1445,18 +1482,31 @@ hf download ${model.repo}${cont}
       executeClearAllRuns();
     });
 
-    /* Restore sample estimates */
+    /* Restore / show sample estimates (explicit opt-in; switches filter to All) */
     const restoreSamples = () => {
       const measuredOnly = state.runs.filter((r) => r.sourceType === 'measured' || r.sourceType === 'partial');
       state.runs = [...measuredOnly, ...DEFAULT_SAMPLE_RUNS.map((r) => ({ ...r }))];
       state.runFilter = 'all';
-      document.querySelector('input[name="run-filter"][value="all"]').checked = true;
+      const allRadio = document.querySelector('input[name="run-filter"][value="all"]');
+      if (allRadio) allRadio.checked = true;
       saveJsonStorage(STORAGE_KEY_RUNS, state.runs);
       renderRunsTable();
-      showToast('Restored 4 sample baseline estimates');
+      showToast('Loaded 4 calibrated sample estimates (shown under All)');
+    };
+    const showOrRestoreSamples = () => {
+      const hasSamples = state.runs.some((r) => r.sourceType === 'sample');
+      if (hasSamples && state.runFilter === 'measured') {
+        state.runFilter = 'all';
+        const allRadio = document.querySelector('input[name="run-filter"][value="all"]');
+        if (allRadio) allRadio.checked = true;
+        renderRunsTable();
+        showToast('Showing sample estimates under All');
+        return;
+      }
+      restoreSamples();
     };
     $('btn-restore-samples').addEventListener('click', restoreSamples);
-    $('btn-empty-restore').addEventListener('click', restoreSamples);
+    $('btn-empty-restore').addEventListener('click', showOrRestoreSamples);
 
     /* Export CSV / JSON */
     $('btn-export-csv').addEventListener('click', () => {
@@ -1497,10 +1547,10 @@ hf download ${model.repo}${cont}
         quant: state.quant,
         kv: state.kvType,
         ctx: state.ctxSize,
-        predicted_per_second: 45.6,
-        prompt_per_second: 326.4,
-        ttft_ms: 392,
-        vram_mb: 4680
+        predicted_per_second: 11.3,
+        prompt_per_second: 188.7,
+        ttft_ms: 724,
+        vram_mb: 4698
       }, null, 2);
       $('import-textarea').focus();
     });
@@ -1535,6 +1585,11 @@ hf download ${model.repo}${cont}
       $('import-textarea').value = '';
       $('import-file').value = '';
       state.runs = [...result.runs, ...state.runs];
+      if (state.runFilter === 'sample') {
+        state.runFilter = 'measured';
+        const measRadio = document.querySelector('input[name="run-filter"][value="measured"]');
+        if (measRadio) measRadio.checked = true;
+      }
       saveJsonStorage(STORAGE_KEY_RUNS, state.runs);
       renderRunsTable();
       const suffix = result.defaultedCount > 0 ? ` (${result.defaultedCount} marked Partial)` : '';
@@ -1914,6 +1969,35 @@ hf download ${model.repo}${cont}
 
     applyOffloadPanel(payload.offload, payload.task_success);
 
+    /* Forward-compatible P13 SLO breakdown & P11 CPU power status notes */
+    const sloBreak = payload.slo_breakdown || (map.slo_attainment && map.slo_attainment.slo_breakdown) || null;
+    if (sloBreak && typeof sloBreak === 'object') {
+      const ttftFail = Number(sloBreak.slo_fail_ttft ?? sloBreak.fail_ttft_only ?? 0);
+      const itlFail = Number(sloBreak.slo_fail_itl ?? sloBreak.fail_itl_only ?? 0);
+      const bothFail = Number(sloBreak.slo_fail_both ?? sloBreak.fail_both ?? 0);
+      const missFail = Number(sloBreak.slo_fail_missing ?? sloBreak.fail_missing ?? 0);
+      const parts = [];
+      if (ttftFail > 0) parts.push(`TTFT ${ttftFail}`);
+      if (itlFail > 0) parts.push(`ITL ${itlFail}`);
+      if (bothFail > 0) parts.push(`both ${bothFail}`);
+      if (missFail > 0) parts.push(`missing ${missFail}`);
+      if (parts.length) {
+        const sloMeta = document.querySelector('[data-kpi-meta="slo_attainment"]');
+        if (sloMeta) sloMeta.title = `SLO failures: ${parts.join(', ')}`;
+        const sloSub = document.querySelector('[data-kpi-sub="slo_attainment"]');
+        if (sloSub && !sloSub.textContent.includes('fail:')) {
+          sloSub.title = `${sloSub.textContent} · fail: ${parts.join(', ')}`;
+        }
+      }
+    }
+    if (payload.cpu_power_status === 'blocked') {
+      const reason = payload.cpu_power_reason ? `CPU power unavailable: ${payload.cpu_power_reason}` : 'CPU power unavailable without admin/driver';
+      for (const k of ['cost_per_1m_tokens', 'tokens_per_joule']) {
+        const metaEl = document.querySelector(`[data-kpi-meta="${k}"]`);
+        if (metaEl) metaEl.title = `GPU only · ${reason}`;
+      }
+    }
+
     if (payload.slo_profile) {
       const r = document.querySelector(`input[name="slo-profile"][value="${payload.slo_profile}"]`);
       if (r && !r.checked) r.checked = true;
@@ -1966,11 +2050,20 @@ hf download ${model.repo}${cont}
       selA.innerHTML = '';
       selB.innerHTML = '';
       if (cachedRunsList.length < 2) {
+        const oa = document.createElement('option');
+        oa.value = '';
+        oa.textContent = 'No runs available';
+        selA.appendChild(oa);
+        selB.appendChild(oa.cloneNode(true));
+        selA.disabled = true;
+        selB.disabled = true;
         $('compare-empty').hidden = false;
         $('compare-table-wrap').hidden = true;
         $('compare-error').hidden = true;
         return;
       }
+      selA.disabled = false;
+      selB.disabled = false;
       for (const r of cachedRunsList) {
         const label = `${r.label || r.run_id} \u00b7 ${r.n_turns || 0}t`;
         const oa = document.createElement('option');

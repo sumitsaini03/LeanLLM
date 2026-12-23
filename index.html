@@ -318,7 +318,7 @@
         <div class="card-head">
           <div>
             <h2 id="vram-heading" class="hero-heading">VRAM Budget</h2>
-            <p class="card-meta" id="hero-model-meta">AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF &middot; Sample profile &middot; RTX 3050 6 GB baseline</p>
+            <p class="card-meta" id="hero-model-meta">AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF &middot; Calibrated profile &middot; RTX 3050 6 GB baseline</p>
           </div>
           <div class="hero-head-right">
             <fieldset class="segmented-control envelope-control" aria-label="Target VRAM envelope">
@@ -347,11 +347,11 @@
 
         <div class="hero-readout-row">
           <div class="hero-primary-figure">
-            <span id="hero-free-value" class="hero-figure">1,447</span>
+            <span id="hero-free-value" class="hero-figure">1,367</span>
             <span id="hero-free-unit" class="hero-unit">MiB free</span>
           </div>
           <div class="hero-fraction mono tabular">
-            <span id="hero-used-value">4,697</span>
+            <span id="hero-used-value">4,777</span>
             <span class="muted"> / </span>
             <span id="hero-total-value">6,144 MiB</span>
             <span class="data-tag" id="hero-estimate-tag">Estimate</span>
@@ -435,12 +435,12 @@
           <div class="metric-cell">
             <dt>Prefill <span class="data-tag-inline">Est.</span></dt>
             <dd class="metric-dd"><span id="kpi-prefill" class="metric-val mono tabular">--</span> <span class="metric-unit">tok/s</span></dd>
-            <dd class="metric-note" id="kpi-prefill-note">Tensor Cores (sm_86)</dd>
+            <dd class="metric-note" id="kpi-prefill-note">llama.cpp b13604 (sm_86)</dd>
           </div>
           <div class="metric-cell">
             <dt>TTFT (128-tok) <span class="data-tag-inline">Est.</span></dt>
             <dd class="metric-dd"><span id="kpi-ttft" class="metric-val mono tabular">--</span> <span class="metric-unit">ms</span></dd>
-            <dd class="metric-note mono tabular" id="kpi-ple">Standard mmap --&nbsp;ms</dd>
+            <dd class="metric-note mono tabular" id="kpi-ple">Cold 128-tok (-ub 2048)</dd>
           </div>
           <div class="metric-cell">
             <dt>System RAM <span class="data-tag-inline">Est.</span></dt>
@@ -494,11 +494,11 @@
                 <span class="mono">f16</span>
               </label>
               <label class="seg-option">
-                <input type="radio" name="kv" value="q8_0" checked>
+                <input type="radio" name="kv" value="q8_0">
                 <span class="mono">q8_0</span>
               </label>
               <label class="seg-option">
-                <input type="radio" name="kv" value="q4_0">
+                <input type="radio" name="kv" value="q4_0" checked>
                 <span class="mono">q4_0</span>
               </label>
             </div>
@@ -564,9 +564,9 @@
             <div class="slider-row">
               <div class="slider-header">
                 <label for="rng-ub" class="control-label">Micro-batch (-ub)</label>
-                <output id="out-ub" for="rng-ub" class="slider-readout mono tabular">1024</output>
+                <output id="out-ub" for="rng-ub" class="slider-readout mono tabular">2048</output>
               </div>
-              <input type="range" id="rng-ub" class="styled-range" min="256" max="2048" step="256" value="1024">
+              <input type="range" id="rng-ub" class="styled-range" min="256" max="2048" step="256" value="2048">
             </div>
             <div class="slider-row">
               <div class="slider-header">
@@ -608,7 +608,7 @@
         <div class="card-head">
           <div>
             <h2 id="cmd-heading" class="card-title">Launch Command</h2>
-            <p class="card-meta">Synced live with engine switch, quant, KV cache, and sampling sliders</p>
+            <p class="card-meta">Synced live &middot; P2 best measured: <code>-ub 2048</code>, <code>q4_0</code> KV (11.3 tok/s decode, 188.7 tok/s prefill)</p>
           </div>
           <div class="inline-tabs" id="cmd-tabs" focusgroup="tablist nomemory" aria-label="Command variant">
             <button type="button" id="cmd-tab-llama" role="tab" aria-selected="true" aria-controls="panel-llama" focusgroupstart>llama.cpp</button>
@@ -712,22 +712,22 @@
         <div class="card-head runs-head">
           <div>
             <h2 id="runs-heading" class="card-title">Benchmark Runs</h2>
-            <p class="card-meta" id="runs-summary">0 measured, 4 sample estimates</p>
+            <p class="card-meta" id="runs-summary">No measured runs recorded yet</p>
           </div>
           <div class="runs-toolbar">
             <fieldset class="segmented-control filter-control">
               <legend class="visually-hidden">Filter runs by source</legend>
               <label class="seg-option">
-                <input type="radio" name="run-filter" value="all" checked>
-                <span>All</span>
-              </label>
-              <label class="seg-option">
-                <input type="radio" name="run-filter" value="measured">
+                <input type="radio" name="run-filter" value="measured" checked>
                 <span>Measured</span>
               </label>
               <label class="seg-option">
                 <input type="radio" name="run-filter" value="sample">
                 <span>Sample</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="run-filter" value="all">
+                <span>All</span>
               </label>
             </fieldset>
             <div class="runs-actions">
@@ -746,16 +746,16 @@
           <p class="mono live-turn-preview" id="live-turn-preview"></p>
         </div>
 
-        <div id="runs-empty" class="empty-state" hidden>
-          <p class="empty-title" id="empty-title">No benchmark runs stored yet</p>
-          <p class="empty-desc" id="empty-desc">Import a <code>llama-server</code> timings JSON, Prometheus <code>/metrics</code> snippet, or CSV file to track real measurements on this GPU.</p>
+        <div id="runs-empty" class="empty-state">
+          <p class="empty-title" id="empty-title">No measured benchmark runs yet</p>
+          <p class="empty-desc" id="empty-desc">Import a <code>llama-server</code> timings JSON, Prometheus <code>/metrics</code> snippet, or CSV file, or load 4 calibrated sample estimates (labeled <code>Sample</code>).</p>
           <div class="empty-actions">
             <button type="button" id="btn-empty-import" class="btn btn-primary btn-small">Import run</button>
             <button type="button" id="btn-empty-restore" class="btn btn-small">Load sample estimates</button>
           </div>
         </div>
 
-        <div id="runs-table-region" tabindex="0" role="region" aria-labelledby="runs-caption" class="table-wrapper">
+        <div id="runs-table-region" tabindex="0" role="region" aria-labelledby="runs-caption" class="table-wrapper" hidden>
           <table id="runs-table" class="runs-table">
             <caption id="runs-caption" class="visually-hidden">Sortable benchmark runs comparing engines, quantizations, KV cache, throughput, latency, and VRAM usage</caption>
             <thead>
@@ -918,7 +918,7 @@
         </dl>
 
         <p class="card-footnote" id="active-model-footnote">
-          Active profile: 35B total / 3.8B active MoE, 10 attention layers (3:1 hybrid). Uses lazy <code>mmap</code> streaming so disk size can exceed host RAM. Figures marked <strong>Est.</strong> or <strong>Sample</strong> are modeled until real runs are imported.
+          Active profile: 35B total / 3.8B active MoE, 10 attention layers (3:1 hybrid). AD-IQ4_XS is calibrated to measured RTX 3050 6 GB runs (llama.cpp b13604 &amp; Strata); other quants are scaled estimates. Figures marked <strong>Est.</strong> or <strong>Sample</strong> are calibrated estimates (cold page-cache prefill can dip ~20–30%).
         </p>
       </section>
 
@@ -958,7 +958,9 @@
             <label class="compare-pick">
               <span class="control-label">Before</span>
               <span class="select-wrap">
-                <select id="cmp-run-a" class="native-select cmp-select" aria-label="Before run"></select>
+                <select id="cmp-run-a" class="native-select cmp-select" aria-label="Before run" disabled>
+                  <option value="">No runs available</option>
+                </select>
                 <svg class="select-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M4.2 6.2L8 10l3.8-3.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
@@ -967,7 +969,9 @@
             <label class="compare-pick">
               <span class="control-label">After</span>
               <span class="select-wrap">
-                <select id="cmp-run-b" class="native-select cmp-select" aria-label="After run"></select>
+                <select id="cmp-run-b" class="native-select cmp-select" aria-label="After run" disabled>
+                  <option value="">No runs available</option>
+                </select>
                 <svg class="select-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M4.2 6.2L8 10l3.8-3.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
@@ -1151,7 +1155,7 @@
   </dialog>
 
   <!-- ACCESSIBLE TOAST REGION -->
-  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
+  <div id="toast-region" class="toast-region" popover="manual" role="region" aria-label="Notifications"></div>
   <div id="sr-live" class="visually-hidden" aria-live="polite"></div>
 
   <script src="app.js" defer></script>
