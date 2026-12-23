@@ -1,0 +1,67 @@
+{
+  "schema_version": "engine-pin-v1",
+  "engine": "llama_cpp",
+  "pinned_date": "2026-12-23",
+  "executable": "D:\\engines\\llama-cpp-cuda\\llama-server.exe",
+  "engine_dir": "D:\\engines\\llama-cpp-cuda",
+  "expected_version": {
+    "build": "b13604",
+    "build_number": 13604,
+    "commit": "eab7ba7ff",
+    "raw_line": "version: 1.2.0-dev (build 13604, commit eab7ba7ff)",
+    "compiler_line": "built with Clang 22.1.8 for Windows x86_64"
+  },
+  "files": [
+    {
+      "name": "llama-server.exe",
+      "path": "D:\\engines\\llama-cpp-cuda\\llama-server.exe",
+      "size_bytes": 10240,
+      "sha256": "2668dce9d87c0754038cce1c230f43e94891c769dce2239838cc947c5a30c076",
+      "role": "launcher_stub"
+    },
+    {
+      "name": "llama-server-impl.dll",
+      "path": "D:\\engines\\llama-cpp-cuda\\llama-server-impl.dll",
+      "size_bytes": 10659328,
+      "sha256": "84a5fe1750ffbb33f27eb3dac4a2557b53c162155873ee2373577b16dcffc4bb",
+      "role": "server_implementation"
+    },
+    {
+      "name": "llama.dll",
+      "path": "D:\\engines\\llama-cpp-cuda\\llama.dll",
+      "size_bytes": 4719616,
+      "sha256": "93be9bde7f5a7e0100a746e4eb4975aac63f63c735e28212eb2a3619abd955d6",
+      "role": "core_inference"
+    },
+    {
+      "name": "llama-common.dll",
+      "path": "D:\\engines\\llama-cpp-cuda\\llama-common.dll",
+      "size_bytes": 8926208,
+      "sha256": "b3d5897df5c7d5e282af90627e25fc88e9b2111ed3f7c0d1b70b2dc152bb5037",
+      "role": "common_runtime"
+    },
+    {
+      "name": "ggml.dll",
+      "path": "D:\\engines\\llama-cpp-cuda\\ggml.dll",
+      "size_bytes": 78848,
+      "sha256": "647881c80e414214483882db761690e4112912c5612ae1b3a2d3540805598322",
+      "role": "ggml_dispatch"
+    },
+    {
+      "name": "ggml-base.dll",
+      "path": "D:\\engines\\llama-cpp-cuda\\ggml-base.dll",
+      "size_bytes": 892416,
+      "sha256": "22936a2a082a04ef20f0216d049de59c8d1ce20e6161db509ca6b405a51018ea",
+      "role": "ggml_base"
+    },
+    {
+      "name": "ggml-cuda.dll",
+      "path": "D:\\engines\\llama-cpp-cuda\\ggml-cuda.dll",
+      "size_bytes": 834070528,
+      "sha256": "32f60fdf1861d5be7e1d61a3edf0d7d8f69060fc21e09e2cccd8c3740a34cfa2",
+      "role": "cuda_backend"
+    }
+  ],
+  "notes": "llama-server.exe is a 10,240-byte launcher stub; real server and CUDA backend code live in llama-server-impl.dll, llama.dll, llama-common.dll, ggml*.dll, and ggml-cuda.dll. All listed files are verified read-only.",
+  "upgrade_policy": "Treat any llama.cpp build or DLL hash change as an explicit isolated experiment variable: run preflight/pin verification before and after, record both hashes, update configs/engine_pin.json in a dedicated commit, and compare with alternating A/B runs on the frozen benchmark suite."
+}
