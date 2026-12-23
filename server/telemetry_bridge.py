@@ -221,6 +221,176 @@ class _PdhPageFaultCounter:
         self._ready = False
 
 
+class _PdhCpuEnergyCounter:
+    """Zero-subprocess non-admin Win32 PDH reader for Windows EMI RAPL package energy.
+
+    Uses \\Energy Meter(RAPL_Package0_PKG)\\Energy (picowatt-hours, exact 64-bit integer)
+    and \\Time (milliseconds). Verified non-admin on AMD Ryzen 5 7235HS / Win11.
+    1 pWh = 3.6e-9 Joules.
+    """
+
+    PDH_FMT_LARGE = 0x00000400
+    PWH_TO_JOULES = 3.6e-9
+    COUNTER_ENERGY = r"\Energy Meter(RAPL_Package0_PKG)\Energy"
+    COUNTER_TIME = r"\Energy Meter(RAPL_Package0_PKG)\Time"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._query = ctypes.c_void_p()
+        self._energy_c = ctypes.c_void_p()
+        self._time_c = ctypes.c_void_p()
+        self._pdh: Any = None
+        self._val_cls: Any = None
+        self._ready = False
+        self._failed_at = 0.0
+        self._status = "unavailable"
+        self._reason: str | None = "Not initialized"
+        self._init()
+
+    def _init(self) -> None:
+        if sys.platform != "win32":
+            self._ready = False
+            self._status = "unavailable"
+            self._reason = f"Windows PDH Energy Meter unsupported on {sys.platform}"
+            self._failed_at = time.perf_counter()
+            return
+        try:
+            pdh = ctypes.WinDLL("pdh")
+            pdh.PdhOpenQueryW.argtypes = [wt.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            pdh.PdhOpenQueryW.restype = ctypes.c_long
+            pdh.PdhAddEnglishCounterW.argtypes = [ctypes.c_void_p, wt.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            pdh.PdhAddEnglishCounterW.restype = ctypes.c_long
+            pdh.PdhCollectQueryData.argtypes = [ctypes.c_void_p]
+            pdh.PdhCollectQueryData.restype = ctypes.c_long
+            pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+            pdh.PdhCloseQuery.restype = ctypes.c_long
+
+            class _PDH_FMT_COUNTERVALUE(ctypes.Structure):
+                class _UNION(ctypes.Union):
+                    _fields_ = [("longValue", ctypes.c_long), ("doubleValue", ctypes.c_double), ("largeValue", ctypes.c_longlong)]
+                _fields_ = [("CStatus", wt.DWORD), ("u", _UNION)]
+
+            self._val_cls = _PDH_FMT_COUNTERVALUE
+            pdh.PdhGetFormattedCounterValue.argtypes = [
+                ctypes.c_void_p,
+                wt.DWORD,
+                ctypes.POINTER(wt.DWORD),
+                ctypes.POINTER(_PDH_FMT_COUNTERVALUE),
+            ]
+            pdh.PdhGetFormattedCounterValue.restype = ctypes.c_long
+
+            query = ctypes.c_void_p()
+            rc_open = pdh.PdhOpenQueryW(None, None, ctypes.byref(query))
+            if rc_open != 0:
+                self._ready = False
+                self._status = "blocked"
+                self._reason = f"PdhOpenQueryW failed: 0x{rc_open & 0xFFFFFFFF:08x}"
+                self._failed_at = time.perf_counter()
+                return
+            energy_c = ctypes.c_void_p()
+            time_c = ctypes.c_void_p()
+            rc_e = pdh.PdhAddEnglishCounterW(query, self.COUNTER_ENERGY, None, ctypes.byref(energy_c))
+            rc_t = pdh.PdhAddEnglishCounterW(query, self.COUNTER_TIME, None, ctypes.byref(time_c))
+            if rc_e != 0 or rc_t != 0:
+                pdh.PdhCloseQuery(query)
+                self._ready = False
+                self._status = "blocked"
+                self._reason = (
+                    f"RAPL Energy Meter counter unavailable (energy=0x{rc_e & 0xFFFFFFFF:08x}, "
+                    f"time=0x{rc_t & 0xFFFFFFFF:08x})"
+                )
+                self._failed_at = time.perf_counter()
+                return
+            self._pdh = pdh
+            self._query = query
+            self._energy_c = energy_c
+            self._time_c = time_c
+            self._ready = True
+            self._status = "available"
+            self._reason = None
+        except Exception as exc:
+            self._ready = False
+            self._status = "blocked"
+            self._reason = f"PDH RAPL init error: {exc}"
+            self._failed_at = time.perf_counter()
+
+    def status_info(self) -> dict[str, Any]:
+        return {
+            "cpu_power_status": self._status,
+            "cpu_power_source": "pdh_rapl_pkg" if self._ready else None,
+            "cpu_power_reason": self._reason,
+        }
+
+    def read_energy_snapshot(self) -> tuple[int, int] | None:
+        """Return (cumulative_energy_pwh, cumulative_time_ms) or None if unavailable."""
+        with self._lock:
+            if not self._ready:
+                if (time.perf_counter() - self._failed_at) < 30.0:
+                    return None
+                self._init()
+                if not self._ready:
+                    return None
+            try:
+                rc = self._pdh.PdhCollectQueryData(self._query)
+                if rc != 0:
+                    self._reason = f"PdhCollectQueryData failed: 0x{rc & 0xFFFFFFFF:08x}"
+                    return None
+                val_e = self._val_cls()
+                val_t = self._val_cls()
+                st_e = self._pdh.PdhGetFormattedCounterValue(self._energy_c, self.PDH_FMT_LARGE, None, ctypes.byref(val_e))
+                st_t = self._pdh.PdhGetFormattedCounterValue(self._time_c, self.PDH_FMT_LARGE, None, ctypes.byref(val_t))
+                if st_e != 0 or st_t != 0 or val_e.CStatus not in (0, 1) or val_t.CStatus not in (0, 1):
+                    return None
+                e_pwh = int(val_e.u.largeValue)
+                t_ms = int(val_t.u.largeValue)
+                if e_pwh < 0 or t_ms < 0:
+                    return None
+                self._status = "available"
+                self._reason = None
+                return e_pwh, t_ms
+            except Exception as exc:
+                self._reason = f"PDH RAPL read error: {exc}"
+                return None
+
+    @classmethod
+    def compute_delta(
+        cls,
+        start: tuple[int, int] | None,
+        end: tuple[int, int] | None,
+        *,
+        min_dt_ms: int = 1,
+    ) -> tuple[float | None, float | None]:
+        """Convert two (energy_pwh, time_ms) snapshots to (energy_j, avg_power_w)."""
+        if start is None or end is None:
+            return None, None
+        de_pwh = end[0] - start[0]
+        dt_ms = end[1] - start[1]
+        if de_pwh < 0 or dt_ms < min_dt_ms:
+            return None, None
+        energy_j = de_pwh * cls.PWH_TO_JOULES
+        avg_w = energy_j / (dt_ms / 1000.0)
+        return round(energy_j, 4), round(avg_w, 2)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._ready and self._query.value:
+                with contextlib.suppress(Exception):
+                    self._pdh.PdhCloseQuery(self._query)
+            self._ready = False
+
+
+_cpu_energy_lock = threading.Lock()
+_cpu_energy_meter: _PdhCpuEnergyCounter | None = None
+
+
+def _get_cpu_energy_meter() -> _PdhCpuEnergyCounter:
+    global _cpu_energy_meter
+    with _cpu_energy_lock:
+        if _cpu_energy_meter is None:
+            _cpu_energy_meter = _PdhCpuEnergyCounter()
+        return _cpu_energy_meter
+
+
 def _read_gpu_power_w_fast() -> float | None:
     """Fast NVML board power read (microwatts -> watts) for per-request energy integration."""
     if not _ensure_nvml():
@@ -234,7 +404,7 @@ def _read_gpu_power_w_fast() -> float | None:
 
 
 class _RequestPowerIntegrator:
-    """Samples live GPU board power during a single inference request and integrates to joules."""
+    """Samples live GPU board power and reads exact Windows EMI RAPL CPU package energy."""
 
     def __init__(self, interval_s: float = 0.025) -> None:
         self._interval_s = interval_s
@@ -242,6 +412,8 @@ class _RequestPowerIntegrator:
         self._samples: list[tuple[float, float]] = []
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._cpu_start: tuple[int, int] | None = None
+        self._cpu_end: tuple[int, int] | None = None
 
     def _capture(self) -> None:
         pw = _read_gpu_power_w_fast()
@@ -251,6 +423,7 @@ class _RequestPowerIntegrator:
                 self._samples.append((now, pw))
 
     def start(self) -> None:
+        self._cpu_start = _get_cpu_energy_meter().read_energy_snapshot()
         self._capture()
         self._thread = threading.Thread(target=self._run, name="leanllm-req-pwr", daemon=True)
         self._thread.start()
@@ -264,6 +437,7 @@ class _RequestPowerIntegrator:
         if self._thread is not None:
             self._thread.join(timeout=0.15)
         self._capture()
+        self._cpu_end = _get_cpu_energy_meter().read_energy_snapshot()
         with self._lock:
             samples = list(self._samples)
         if len(samples) < 2:
@@ -272,6 +446,10 @@ class _RequestPowerIntegrator:
         dt = samples[-1][0] - samples[0][0]
         avg_w = round(energy_j / dt, 2) if (energy_j is not None and dt > 0) else round(sum(p for _, p in samples) / len(samples), 2)
         return energy_j, avg_w, len(samples)
+
+    def cpu_energy(self) -> tuple[float | None, float | None]:
+        """Return (cpu_energy_j, avg_cpu_power_w) measured across the request via RAPL PKG."""
+        return _PdhCpuEnergyCounter.compute_delta(self._cpu_start, self._cpu_end, min_dt_ms=1)
 
 if sys.platform == "win32":
     class _PERFORMANCE_INFORMATION(ctypes.Structure):
@@ -613,6 +791,10 @@ def get_hardware_metrics(
         "ram_avail_gb": ram_avail_gb,
         "ram_pct": ram_pct,
         "cpu_pct": cpu_pct,
+        "cpu_power_w": sc.get("cpu_power_w"),
+        "cpu_power_status": sc.get("cpu_power_status", "unavailable"),
+        "cpu_power_source": sc.get("cpu_power_source"),
+        "cpu_power_reason": sc.get("cpu_power_reason"),
         **kernel,
         "disk_read_mbs": disk_read_mbs,
         "disk_write_mbs": disk_write_mbs,
@@ -650,9 +832,14 @@ class HardwareSampler:
             "pcie_rx_mbs": None,
             "hard_page_faults_s": None,
             "page_reads_s": None,
+            "cpu_power_w": None,
+            "cpu_power_status": "unavailable",
+            "cpu_power_source": None,
+            "cpu_power_reason": "Not sampled yet",
             "drives": [],
         }
         self._pdh: _PdhPageFaultCounter | None = None
+        self._cpu_snap_prev: tuple[int, int] | None = None
         self._snapshot: dict[str, Any] = {}
         self._snapshot_json: str = "{}"
         self._ring: collections.deque[dict[str, Any]] = collections.deque(maxlen=ring_size)
@@ -768,10 +955,24 @@ class HardwareSampler:
         last_drive_ts = 0.0
         if self._pdh is None:
             self._pdh = _PdhPageFaultCounter()
+        cpu_meter = _get_cpu_energy_meter()
         while not self._stop.is_set():
             now = time.perf_counter()
             tx, rx = _read_pcie_throughput()
             hard_pf, page_rd = self._pdh.read() if self._pdh is not None else (None, None)
+            cpu_power_w = self._slow_cache.get("cpu_power_w")
+            cur_cpu_snap = cpu_meter.read_energy_snapshot()
+            if cur_cpu_snap is not None:
+                if self._cpu_snap_prev is not None:
+                    _, calc_w = _PdhCpuEnergyCounter.compute_delta(self._cpu_snap_prev, cur_cpu_snap, min_dt_ms=100)
+                    if calc_w is not None:
+                        cpu_power_w = calc_w
+                        self._cpu_snap_prev = cur_cpu_snap
+                    elif cur_cpu_snap[1] < self._cpu_snap_prev[1] or cur_cpu_snap[0] < self._cpu_snap_prev[0]:
+                        self._cpu_snap_prev = cur_cpu_snap
+                else:
+                    self._cpu_snap_prev = cur_cpu_snap
+            cpu_info = cpu_meter.status_info()
             drives = self._slow_cache.get("drives", [])
             if (now - last_drive_ts) >= 2.0:
                 drives = _read_disk_space()
@@ -781,6 +982,8 @@ class HardwareSampler:
                 "pcie_rx_mbs": rx,
                 "hard_page_faults_s": hard_pf,
                 "page_reads_s": page_rd,
+                "cpu_power_w": cpu_power_w,
+                **cpu_info,
                 "drives": drives,
             }
             self._stop.wait(0.25)
@@ -1294,6 +1497,85 @@ def _count_text_tool_calls(text: str) -> int:
     return len(_TEXT_TOOL_RE.findall(text))
 
 
+class _InlineThinkTracker:
+    """O(1)-memory streaming splitter for inline <think>...</think> blocks."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self._pending = ""
+        self.reasoning_chars = 0
+        self.content_chars = 0
+
+    def feed(self, text: str) -> None:
+        if not text:
+            return
+        buf = self._pending + text
+        self._pending = ""
+        while buf:
+            tag = self._CLOSE if self.in_think else self._OPEN
+            pos = buf.find(tag)
+            if pos != -1:
+                if self.in_think:
+                    self.reasoning_chars += pos
+                else:
+                    self.content_chars += pos
+                buf = buf[pos + len(tag):]
+                self.in_think = not self.in_think
+                continue
+            # Keep only a suffix that could be a partial prefix of `tag`.
+            keep = 0
+            max_check = min(len(tag) - 1, len(buf))
+            for k in range(max_check, 0, -1):
+                if tag.startswith(buf[-k:]):
+                    keep = k
+                    break
+            flush_len = len(buf) - keep
+            if flush_len > 0:
+                if self.in_think:
+                    self.reasoning_chars += flush_len
+                else:
+                    self.content_chars += flush_len
+            self._pending = buf[flush_len:] if keep else ""
+            break
+
+    def finish(self) -> tuple[int, int]:
+        if self._pending:
+            if self.in_think:
+                self.reasoning_chars += len(self._pending)
+            else:
+                self.content_chars += len(self._pending)
+            self._pending = ""
+        return self.reasoning_chars, self.content_chars
+
+
+def _extract_reasoning_tokens(usage: dict[str, Any], timings: dict[str, Any]) -> int | None:
+    ctd = usage.get("completion_tokens_details")
+    if isinstance(ctd, dict) and ctd.get("reasoning_tokens") is not None:
+        try:
+            return int(ctd["reasoning_tokens"])
+        except (TypeError, ValueError):
+            pass
+    if timings.get("reasoning_tokens") is not None:
+        try:
+            return int(timings["reasoning_tokens"])
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _split_think_text(content: str, reasoning_content: str) -> tuple[int, int]:
+    if reasoning_content:
+        return len(reasoning_content), len(content)
+    if "<think>" in content:
+        tracker = _InlineThinkTracker()
+        tracker.feed(content)
+        return tracker.finish()
+    return 0, len(content)
+
+
 # ---------------------------------------------------------------------------
 # Static dashboard routes (minimalist bento default + legacy /cockpit)
 # ---------------------------------------------------------------------------
@@ -1402,57 +1684,6 @@ def _nearest_rank_p99(values: list[float]) -> float | None:
     ordered = sorted(values)
     idx = max(0, min(len(ordered) - 1, int((0.99 * len(ordered) + 0.999999)) - 1))
     return ordered[idx]
-
-
-def _read_eval_quant_loss(eval_path: Path | None = None) -> dict[str, Any]:
-    target = eval_path or STATE.eval_jsonl_path
-    if not target.exists() or target.stat().st_size == 0:
-        return {"value": None, "note": "No eval runs yet", "tag": "na", "last_power_w": None}
-    scores: dict[str, tuple[int, int]] = {}
-    last_qwen4_power_w: float | None = None
-    try:
-        for line in target.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            ev = rec.get("evals") or []
-            if not ev:
-                continue
-            passed = sum(1 for item in ev if item.get("passed"))
-            key = f"{rec.get('model','')}|{rec.get('kv','')}"
-            scores[key] = (passed, len(ev))
-            if "qwen4" in str(rec.get("model", "")).lower():
-                for kpi_row in rec.get("kpi") or ():
-                    pwr = (kpi_row.get("hw") or {}).get("gpu_power_peak_w")
-                    if kpi_row.get("name") == "kpi_codegen_256" and pwr:
-                        last_qwen4_power_w = float(pwr)
-    except Exception:
-        return {"value": None, "note": "Eval file unreadable", "tag": "na", "last_power_w": None}
-
-    # Prefer Qwen4-35B-A3B baseline delta (measured f16 vs q4_0), then Qwen3-0.6B.
-    for model, base_kv, cmp_kv in (
-        ("qwen4-35b-a3b", "f16", "q4_0"),
-        ("qwen4-35b-a3b", "f16", "q8_0"),
-        ("qwen3-0.6b", "f16", "q4_0"),
-    ):
-        bk = f"{model}|{base_kv}"
-        ck = f"{model}|{cmp_kv}"
-        if bk in scores and ck in scores:
-            bp, bt = scores[bk]
-            cp, ct = scores[ck]
-            loss_pp = round(((cp / max(ct, 1)) - (bp / max(bt, 1))) * 100.0, 1)
-            q3_note = ""
-            if "qwen3-0.6b|f16" in scores and "qwen3-0.6b|q4_0" in scores:
-                q3b = scores["qwen3-0.6b|f16"]
-                q3c = scores["qwen3-0.6b|q4_0"]
-                q3_note = f"; 0.6B q4_0: {q3c[0]}/{q3c[1]} vs {q3b[0]}/{q3b[1]}"
-            return {
-                "value": loss_pp,
-                "note": f"Qwen4 {cmp_kv} {cp}/{ct} vs {base_kv} {bp}/{bt}{q3_note}",
-                "tag": "measured",
-                "last_power_w": last_qwen4_power_w,
-            }
-    return {"value": None, "note": "Need baseline f16 & quant eval runs", "tag": "na", "last_power_w": last_qwen4_power_w}
 
 
 def _build_offload_snapshot(hw: dict[str, Any], eng: dict[str, Any]) -> dict[str, Any]:
@@ -1639,6 +1870,7 @@ def compute_efficiency_kpis(
             "sub": "Legacy CSV lacks busy_ms (run bench_runner)" if is_legacy else "No SLO turns with busy_ms",
             "reason": "Legacy CSV lacks busy_ms" if is_legacy else "No valid turns in scope",
             "n": n_turns,
+            "slo_breakdown": summary["slo_breakdown"] if not is_legacy else None,
             "timestamp": scope_ts,
         }
     else:
@@ -1651,6 +1883,11 @@ def compute_efficiency_kpis(
             "output_tps": gp["output_tps"],
             "slo_output_tokens": gp["slo_output_tokens"],
             "total_output_tokens": gp["total_output_tokens"],
+            "slo_fail_ttft": gp["slo_fail_ttft"],
+            "slo_fail_itl": gp["slo_fail_itl"],
+            "slo_fail_both": gp["slo_fail_both"],
+            "slo_fail_missing": gp["slo_fail_missing"],
+            "slo_breakdown": gp["slo_breakdown"],
             "busy_s": gp["busy_s"],
             "n": gp["slo_total"],
             "timestamp": scope_ts,
@@ -1658,17 +1895,94 @@ def compute_efficiency_kpis(
 
     # SLO attainment uses real busy_ms turns when available; on legacy CSV keep clearly stale over scoped config.
     if is_legacy:
-        slo_elig = [t for t in turns if t.get("ttft_ms") is not None and t.get("tpot_ms") is not None]
-        slo_pass_n = sum(1 for t in slo_elig if float(t["ttft_ms"]) <= slo_ttft and float(t["tpot_ms"]) <= slo_itl)
-        slo_pct = round((slo_pass_n / len(slo_elig)) * 100.0, 1) if slo_elig else None
-        slo_n = len(slo_elig)
+        slo_pass_n = 0
+        slo_fail_ttft = 0
+        slo_fail_itl = 0
+        slo_fail_both = 0
+        slo_fail_missing = 0
+        legacy_failures: list[dict[str, Any]] = []
+        for idx, t in enumerate(turns):
+            if t.get("ttft_ms") is None or t.get("tpot_ms") is None:
+                slo_fail_missing += 1
+                legacy_failures.append({
+                    "index": idx,
+                    "turn_id": t.get("turn_id"),
+                    "task_name": t.get("task_name"),
+                    "failed_conditions": ["missing_metrics"],
+                    "ttft_ms": t.get("ttft_ms"),
+                    "itl_ms": t.get("tpot_ms"),
+                    "tpot_ms": t.get("tpot_ms"),
+                    "itl_metric": None,
+                })
+                continue
+            ft = float(t["ttft_ms"]) > slo_ttft
+            fi = float(t["tpot_ms"]) > slo_itl
+            if ft and fi:
+                slo_fail_both += 1
+                legacy_failures.append({
+                    "index": idx,
+                    "turn_id": t.get("turn_id"),
+                    "task_name": t.get("task_name"),
+                    "failed_conditions": ["ttft", "itl"],
+                    "ttft_ms": float(t["ttft_ms"]),
+                    "itl_ms": float(t["tpot_ms"]),
+                    "tpot_ms": float(t["tpot_ms"]),
+                    "itl_metric": "tpot_ms",
+                })
+            elif ft:
+                slo_fail_ttft += 1
+                legacy_failures.append({
+                    "index": idx,
+                    "turn_id": t.get("turn_id"),
+                    "task_name": t.get("task_name"),
+                    "failed_conditions": ["ttft"],
+                    "ttft_ms": float(t["ttft_ms"]),
+                    "itl_ms": float(t["tpot_ms"]),
+                    "tpot_ms": float(t["tpot_ms"]),
+                    "itl_metric": "tpot_ms",
+                })
+            elif fi:
+                slo_fail_itl += 1
+                legacy_failures.append({
+                    "index": idx,
+                    "turn_id": t.get("turn_id"),
+                    "task_name": t.get("task_name"),
+                    "failed_conditions": ["itl"],
+                    "ttft_ms": float(t["ttft_ms"]),
+                    "itl_ms": float(t["tpot_ms"]),
+                    "tpot_ms": float(t["tpot_ms"]),
+                    "itl_metric": "tpot_ms",
+                })
+            else:
+                slo_pass_n += 1
+        slo_n = slo_pass_n + slo_fail_ttft + slo_fail_itl + slo_fail_both
+        slo_pct = round((slo_pass_n / slo_n) * 100.0, 1) if slo_n else None
         slo_sub = f"{slo_pass_n}/{slo_n} · {scope['label']}" if slo_n else "No eligible turns"
         slo_tag = "stale" if slo_pct is not None else "na"
+        slo_breakdown = {
+            "pass": slo_pass_n,
+            "fail_ttft": slo_fail_ttft,
+            "fail_itl": slo_fail_itl,
+            "fail_both": slo_fail_both,
+            "fail_missing": slo_fail_missing,
+            "itl_p95_fail_tpot_pass": 0,
+            "tool_call_buffered_gap_count": 0,
+            "total_turns": len(turns),
+            "slo_total": slo_n,
+            "slo_ttft_ms": slo_ttft,
+            "slo_itl_ms": slo_itl,
+            "itl_metric_counts": {"itl_p95_ms": 0, "tpot_ms": slo_n},
+            "turn_failures": legacy_failures,
+            "homogeneous": summary["homogeneous"],
+            "distinct_configs": summary["distinct_configs"],
+        }
+        gp_kpi["slo_breakdown"] = slo_breakdown
     else:
         slo_pct = gp["slo_pct"]
         slo_n = gp["slo_total"]
         slo_sub = f"{gp['slo_pass']}/{slo_n} · TTFT≤{int(slo_ttft/1000)}s ITL≤{int(slo_itl)}ms" if slo_n else "No eligible turns"
         slo_tag = ("measured" if eng_online else "stale") if slo_pct is not None else "na"
+        slo_breakdown = gp["slo_breakdown"]
 
     # Percentiles: P50 / P95 / P99 with low-confidence flag when n < 100
     ttft_tag = ("measured" if eng_online else "stale") if ttft_b["p99"] is not None else "na"
@@ -1957,6 +2271,16 @@ def compute_efficiency_kpis(
         else f"GPU only · ${kwh_rate:.2f}/kWh (no energy samples)"
     )
 
+    cpu_info = (
+        {
+            "cpu_power_status": hw["cpu_power_status"],
+            "cpu_power_source": hw.get("cpu_power_source"),
+            "cpu_power_reason": hw.get("cpu_power_reason"),
+        }
+        if hw.get("cpu_power_status") in ("available", "blocked")
+        else _get_cpu_energy_meter().status_info()
+    )
+
     return {
         "slo_profile": profile_key,
         "slo_ttft_ms": slo_ttft,
@@ -1964,6 +2288,22 @@ def compute_efficiency_kpis(
         "cost_per_kwh": kwh_rate,
         "sample_runs": n_turns,
         "engine_online": eng_online,
+        "cpu_power_status": cpu_info["cpu_power_status"],
+        "cpu_power_source": cpu_info["cpu_power_source"],
+        "cpu_power_reason": cpu_info["cpu_power_reason"],
+        "cpu_power_w": hw.get("cpu_power_w"),
+        "cpu_energy": {
+            "scope": "CPU package (Windows EMI RAPL)",
+            "cpu_energy_j": summary["cpu_energy_j"],
+            "cpu_energy_turns": summary["cpu_energy_turns"],
+            "cpu_tokens_per_joule": summary["cpu_tokens_per_joule"],
+            "gpu_plus_cpu_scope": "GPU + CPU package (excludes RAM/display/SSD/VRM loss)",
+            "total_energy_j": summary["total_energy_j"],
+            "total_energy_turns": summary["total_energy_turns"],
+            "total_tokens_per_joule": summary["total_tokens_per_joule"],
+            "total_cost_per_1m_usd": summary["total_cost_per_1m_usd"],
+        },
+        "slo_breakdown": slo_breakdown,
         "scope": {
             "run_id": scope["run_id"],
             "label": scope["label"],
@@ -1980,6 +2320,10 @@ def compute_efficiency_kpis(
             "tool_parsed_pct": summary["tool_parsed_pct"],
             "tool_parsed": summary["tool_parsed"],
             "tool_total": summary["tool_total"],
+            "finish_reason_counts": summary["finish_reason_counts"],
+            "truncated_count": summary["truncated_count"],
+            "truncated_total": summary["truncated_total"],
+            "truncated_pct": summary["truncated_pct"],
         },
         "offload": _build_offload_snapshot(hw, eng),
         "ridge_point_flop_b": GPU_RIDGE_POINT_FLOP_B,
@@ -1994,6 +2338,7 @@ def compute_efficiency_kpis(
                 "unit": "%",
                 "tag": slo_tag,
                 "sub": slo_sub,
+                "slo_breakdown": slo_breakdown,
                 "n": slo_n,
                 "timestamp": scope_ts,
             },
@@ -2231,8 +2576,19 @@ async def api_runs_grade(run_id: str, request: Request) -> dict[str, Any]:
 @app.get("/api/runs")
 async def api_runs() -> dict[str, Any]:
     items = await asyncio.to_thread(list_run_records, STATE.runs_dir)
-    compact = [
-        {
+    compact = []
+    for r in items:
+        existing_summary = r.get("summary")
+        if isinstance(existing_summary, dict) and "slo_breakdown" in existing_summary:
+            summary = existing_summary
+        else:
+            summary = summarize_run_turns(
+                r.get("turns") or [],
+                slo_profile=STATE.slo_profile,
+                cost_per_kwh=STATE.cost_per_kwh,
+                wall_window_s=r.get("wall_window_s"),
+            )
+        compact.append({
             "run_id": r.get("run_id"),
             "label": r.get("label"),
             "status": r.get("status"),
@@ -2240,11 +2596,10 @@ async def api_runs() -> dict[str, Any]:
             "finished_at": r.get("finished_at"),
             "n_turns": len(r.get("turns") or []),
             "fingerprint": r.get("fingerprint", {}),
-            "summary": r.get("summary") or summarize_run_turns(r.get("turns") or [], slo_profile=STATE.slo_profile, cost_per_kwh=STATE.cost_per_kwh, wall_window_s=r.get("wall_window_s")),
+            "summary": summary,
+            "slo_breakdown": summary.get("slo_breakdown"),
             "error": r.get("error"),
-        }
-        for r in items
-    ]
+        })
     return {"runs": compact, "active_run_id": STATE.active_run_id}
 
 
@@ -2475,6 +2830,7 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
 
         t_end = time.perf_counter()
         gpu_energy_j, avg_gpu_power_w, energy_samples = pwr_sampler.finish()
+        cpu_energy_j, avg_cpu_power_w = pwr_sampler.cpu_energy()
         if resp.status_code >= 400:
             err_text = resp.text[:500]
             STATE.publish_event({"type": "turn_error", "turn_id": turn_id, "engine": eng, "error": f"HTTP {resp.status_code}: {err_text}"})
@@ -2487,12 +2843,26 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
         choices = data.get("choices") if isinstance(data.get("choices"), list) else []
-        first_msg = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+        first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+        first_msg = first_choice.get("message", {}) if isinstance(first_choice.get("message"), dict) else {}
+        finish_reason = str(first_choice["finish_reason"]) if first_choice.get("finish_reason") else None
         content = str(first_msg.get("content") or "")
+        reasoning_content = str(first_msg.get("reasoning_content") or "")
+        reasoning_chars, content_chars = _split_think_text(content, reasoning_content)
         tool_calls_list = first_msg.get("tool_calls") if isinstance(first_msg.get("tool_calls"), list) else []
         tool_call_count = len(tool_calls_list) or _count_text_tool_calls(content)
         prompt_tokens = int(usage["prompt_tokens"]) if usage.get("prompt_tokens") is not None else None
         completion_tokens = int(usage["completion_tokens"]) if usage.get("completion_tokens") is not None else None
+        if completion_tokens is None and timings.get("predicted_n") is not None:
+            completion_tokens = int(timings["predicted_n"])
+        reasoning_tokens = _extract_reasoning_tokens(usage, timings)
+        content_tokens = (
+            max(0, completion_tokens - reasoning_tokens)
+            if (reasoning_tokens is not None and completion_tokens is not None)
+            else None
+        )
+        truncated = finish_reason == "length"
+        empty_content_with_reasoning = reasoning_chars > 0 and content_chars == 0 and tool_call_count == 0
         ptd = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
         cache_n = int(timings["cache_n"]) if timings.get("cache_n") is not None else (int(ptd["cached_tokens"]) if ptd.get("cached_tokens") is not None else None)
         if timings.get("prompt_n") is not None:
@@ -2501,6 +2871,8 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
             prompt_n = max(0, prompt_tokens - cache_n)
         else:
             prompt_n = prompt_tokens
+        if prompt_tokens is None and prompt_n is not None and cache_n is not None:
+            prompt_tokens = prompt_n + cache_n
 
         auto_tool_parsed = tool_parsed_hdr
         if auto_tool_parsed is None and tool_calls_list:
@@ -2569,6 +2941,15 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
             "gpu_energy_j": gpu_energy_j,
             "avg_gpu_power_w": avg_gpu_power_w,
             "energy_samples": energy_samples,
+            "cpu_energy_j": cpu_energy_j,
+            "avg_cpu_power_w": avg_cpu_power_w,
+            "finish_reason": finish_reason,
+            "reasoning_chars": reasoning_chars,
+            "content_chars": content_chars,
+            "reasoning_tokens": reasoning_tokens,
+            "content_tokens": content_tokens,
+            "truncated": truncated,
+            "empty_content_with_reasoning": empty_content_with_reasoning,
             "tool_parsed": auto_tool_parsed,
             "task_passed": task_passed_hdr,
         }
@@ -2624,6 +3005,14 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
         itl_samples: list[float] = []
         sse_buf = bytearray()
         chunk_count = 0
+        content_chunks = 0
+        reasoning_chunks = 0
+        reasoning_chars = 0
+        content_raw_chars = 0
+        saw_reasoning_field = False
+        think_tracker = _InlineThinkTracker()
+        finish_reason: str | None = None
+        last_usage: dict[str, Any] = {}
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
         timings: dict[str, Any] = {}
@@ -2658,6 +3047,7 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                         continue
                     if isinstance(evt.get("usage"), dict):
                         u = evt["usage"]
+                        last_usage = {**last_usage, **u}
                         if u.get("prompt_tokens") is not None:
                             prompt_tokens = int(u["prompt_tokens"])
                         if u.get("completion_tokens") is not None:
@@ -2671,12 +3061,16 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                     for ch in evt.get("choices") or ():
                         if not isinstance(ch, dict):
                             continue
+                        ch_fr = ch.get("finish_reason")
+                        if ch_fr:
+                            finish_reason = str(ch_fr)
                         delta = ch.get("delta") or {}
                         txt = delta.get("content") or ""
                         reasoning = delta.get("reasoning_content") or ""
                         tcs = delta.get("tool_calls") or ()
                         if txt or reasoning or tcs:
                             now_tok = time.perf_counter()
+                            chunk_count += 1
                             if t_first is None:
                                 t_first = now_tok
                                 t_prev_tok = now_tok
@@ -2686,15 +3080,19 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                                     itl_samples.append(round(gap_ms, 2))
                                 t_prev_tok = now_tok
                         if txt:
-                            chunk_count += 1
+                            content_chunks += 1
+                            content_raw_chars += len(txt)
+                            think_tracker.feed(txt)
                             if not content_has_text_tc:
                                 tc_tail = (tc_tail + txt)[-24:]
                                 if "<tool_call>" in tc_tail or "<function=" in tc_tail:
                                     content_has_text_tc = True
                             if has_subs:
                                 STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "kind": "text", "text": txt})
-                        elif reasoning:
-                            chunk_count += 1
+                        if reasoning:
+                            saw_reasoning_field = True
+                            reasoning_chunks += 1
+                            reasoning_chars += len(reasoning)
                             if has_subs:
                                 STATE.publish_event({"type": "turn_delta", "turn_id": turn_id, "kind": "think", "text": reasoning})
                         for tc in tcs:
@@ -2719,6 +3117,7 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
         finally:
             t_end = time.perf_counter()
             gpu_energy_j, avg_gpu_power_w, energy_samples = pwr_sampler.finish()
+            cpu_energy_j, avg_cpu_power_w = pwr_sampler.cpu_energy()
             STATE.active_turns = max(0, STATE.active_turns - 1)
             # Aborted requests are NOT KV preemptions! Track separately.
             if not saw_done and chunk_count == 0:
@@ -2730,6 +3129,8 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                 prompt_n = max(0, prompt_tokens - cache_n)
             else:
                 prompt_n = prompt_tokens
+            if prompt_tokens is None and prompt_n is not None and cache_n is not None:
+                prompt_tokens = prompt_n + cache_n
             if cache_n is not None:
                 STATE.cache_hits_total += cache_n
             if prompt_n is not None:
@@ -2739,8 +3140,26 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
             if timings.get("draft_n_accepted") is not None:
                 STATE.draft_accepted_total += int(timings["draft_n_accepted"])
             await upstream.aclose()
-            eff_completion = completion_tokens if completion_tokens is not None else (chunk_count or None)
+            if completion_tokens is not None:
+                eff_completion = completion_tokens
+            elif timings.get("predicted_n") is not None:
+                eff_completion = int(timings["predicted_n"])
+            else:
+                eff_completion = chunk_count or None
+            if saw_reasoning_field:
+                final_reasoning_chars = reasoning_chars
+                final_content_chars = content_raw_chars
+            else:
+                final_reasoning_chars, final_content_chars = think_tracker.finish()
+            reasoning_tokens = _extract_reasoning_tokens(last_usage, timings)
+            content_tokens = (
+                max(0, eff_completion - reasoning_tokens)
+                if (reasoning_tokens is not None and eff_completion is not None)
+                else None
+            )
+            truncated = finish_reason == "length"
             tool_call_count = len(tool_indices) or (1 if content_has_text_tc else 0)
+            empty_content_with_reasoning = final_reasoning_chars > 0 and final_content_chars == 0 and tool_call_count == 0
             metrics = _compute_metrics(
                 t0=t0,
                 t_first=t_first,
@@ -2818,6 +3237,17 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
                 "gpu_energy_j": gpu_energy_j,
                 "avg_gpu_power_w": avg_gpu_power_w,
                 "energy_samples": energy_samples,
+                "cpu_energy_j": cpu_energy_j,
+                "avg_cpu_power_w": avg_cpu_power_w,
+                "finish_reason": finish_reason,
+                "reasoning_chars": final_reasoning_chars,
+                "content_chars": final_content_chars,
+                "reasoning_chunks": reasoning_chunks,
+                "content_chunks": content_chunks,
+                "reasoning_tokens": reasoning_tokens,
+                "content_tokens": content_tokens,
+                "truncated": truncated,
+                "empty_content_with_reasoning": empty_content_with_reasoning,
                 "tool_parsed": auto_tool_parsed,
                 "task_passed": task_passed_hdr,
                 "aborted": (not saw_done and chunk_count == 0),
