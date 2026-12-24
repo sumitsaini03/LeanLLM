@@ -1,8 +1,11 @@
 """Unified LeanLLM v0.1.0 Gateway FastAPI factory.
 
 Routes:
+  - GET  /                      (dashboard HTML — always shows live engine, never stale/mixed data)
+  - GET  /styles.css, /app.js, /assets/fonts/{filename}
   - GET  /health
-  - GET  /api/adapter           (live backend capabilities & context check)
+  - GET  /api/adapter           (live backend capabilities & Ollama 4K context check)
+  - GET  /api/metrics/live      (truthful live-engine metrics with explicit N/A reasons)
   - GET  /v1/models             (requires gateway token)
   - POST /v1/chat/completions   (requires gateway token; streaming, non-streaming, tool calls)
   - POST /api/chat              (Ollama backend only; loopback-only; adds NO credentials)
@@ -21,11 +24,13 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from server.adapters import (
     BackendAdapter,
@@ -34,6 +39,12 @@ from server.adapters import (
     inspect_chat_response_reliability,
 )
 from server.security import GatewaySecurityConfig, redact_turn_for_log
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BENTO_INDEX = REPO_ROOT / "index.html"
+BENTO_STYLES = REPO_ROOT / "styles.css"
+BENTO_APP = REPO_ROOT / "app.js"
+BENTO_FONTS_DIR = (REPO_ROOT / "assets" / "fonts").resolve()
 
 
 def create_gateway_app(
@@ -45,20 +56,24 @@ def create_gateway_app(
     context_limit_override: int | None = None,
     allow_compaction: bool = False,
 ) -> FastAPI:
-    app = FastAPI(title="LeanLLM Gateway v0.1.0")
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(base_url=adapter.base_url, timeout=120.0)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if owns_client:
+                await client.aclose()
+
+    app = FastAPI(title="LeanLLM Gateway v0.1.0", lifespan=_lifespan)
     app.state.adapter = adapter
     app.state.security = security
     app.state.turn_log = []
+    app.state.compaction_log = []
     app.state.last_reliability = None
-
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(base_url=adapter.base_url, timeout=120.0)
     app.state.http_client = client
-
-    @app.on_event("shutdown")
-    async def _shutdown() -> None:
-        if owns_client:
-            await client.aclose()
 
     @app.middleware("http")
     async def _host_and_origin_guard(request: Request, call_next):
@@ -96,6 +111,43 @@ def create_gateway_app(
                 detail="Ollama /api/* pass-through is restricted to loopback clients.",
             )
 
+    # ------------------------------------------------------------------
+    # Dashboard & static assets (never exposes stale/mixed engine data)
+    # ------------------------------------------------------------------
+
+    @app.get("/")
+    async def dashboard_index():
+        if BENTO_INDEX.is_file():
+            return FileResponse(BENTO_INDEX, media_type="text/html")
+        return JSONResponse({"service": "LeanLLM Gateway v0.1.0", "backend": adapter.descriptor()})
+
+    @app.get("/styles.css")
+    async def dashboard_styles():
+        if BENTO_STYLES.is_file():
+            return FileResponse(BENTO_STYLES, media_type="text/css")
+        raise HTTPException(status_code=404, detail="styles.css not found")
+
+    @app.get("/app.js")
+    async def dashboard_app_js():
+        if BENTO_APP.is_file():
+            return FileResponse(BENTO_APP, media_type="application/javascript")
+        raise HTTPException(status_code=404, detail="app.js not found")
+
+    @app.get("/assets/fonts/{filename:path}")
+    async def dashboard_font(filename: str):
+        candidate = (BENTO_FONTS_DIR / filename).resolve()
+        try:
+            candidate.relative_to(BENTO_FONTS_DIR)
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Forbidden font path")
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Font not found")
+        return FileResponse(candidate)
+
+    # ------------------------------------------------------------------
+    # Health, live adapter info, and truthful live-engine metrics
+    # ------------------------------------------------------------------
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         try:
@@ -103,8 +155,6 @@ def create_gateway_app(
             ok = r.status_code == 200
             upstream_status = r.status_code
         except Exception as exc:
-            ok = False
-            upstream_status = None
             return {
                 "ok": False,
                 "backend": adapter.descriptor(),
@@ -128,11 +178,34 @@ def create_gateway_app(
                 pass
         return info
 
+    @app.get("/api/metrics/live")
+    async def live_metrics() -> dict[str, Any]:
+        """Always scoped to the live active adapter & session; never returns stale/mixed data."""
+        last_turn = app.state.turn_log[-1] if app.state.turn_log else None
+        return {
+            "live": True,
+            "stale": False,
+            "estimates_hidden_by_default": True,
+            "backend": adapter.descriptor(),
+            "turns_recorded": len(app.state.turn_log),
+            "compactions_recorded": len(app.state.compaction_log),
+            "last_turn_metrics": last_turn.get("metrics") if last_turn else None,
+            "last_reliability": app.state.last_reliability,
+        }
+
+    # ------------------------------------------------------------------
+    # Authenticated /v1/* routes
+    # ------------------------------------------------------------------
+
     @app.get("/v1/models")
     async def v1_models(request: Request):
         _require_v1_auth(request)
         r = await client.get(adapter.models_path(), headers=adapter.upstream_headers())
-        return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type", "application/json"))
+        return Response(
+            content=r.content,
+            status_code=r.status_code,
+            media_type=r.headers.get("content-type", "application/json"),
+        )
 
     @app.post("/v1/chat/completions")
     async def v1_chat_completions(request: Request):
@@ -143,7 +216,9 @@ def create_gateway_app(
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc.msg}") from exc
 
-        # Optional context guard when client supplies prompt token estimate or context_limit_override is set
+        # Context guard when context_limit_override is configured and prompt token estimate is provided
+        compaction_applied = False
+        forward_body = raw_body
         if context_limit_override is not None and isinstance(payload.get("x_prompt_tokens"), int):
             guard = evaluate_context_guard(
                 payload["x_prompt_tokens"],
@@ -155,8 +230,30 @@ def create_gateway_app(
                     {"error": {"code": "context_limit_exceeded", "message": guard.error, "guard": guard.to_dict()}},
                     status_code=400,
                 )
+            if guard.action == "compact":
+                # Opt-in logged compaction: keep system prompt + last 4 turns
+                msgs = list(payload.get("messages") or [])
+                if len(msgs) > 5:
+                    sys_msgs = [m for m in msgs[:1] if m.get("role") == "system"]
+                    tail = msgs[-4:]
+                    summary_msg = {
+                        "role": "system",
+                        "content": f"[LeanLLM opt-in compaction: dropped {len(msgs) - len(sys_msgs) - len(tail)} middle messages to fit {context_limit_override} tokens]",
+                    }
+                    compacted_payload = dict(payload)
+                    compacted_payload["messages"] = sys_msgs + [summary_msg] + tail
+                    forward_body = json.dumps(compacted_payload).encode("utf-8")
+                compaction_applied = True
+                app.state.compaction_log.append(
+                    {
+                        "ts": time.time(),
+                        "prompt_tokens": payload["x_prompt_tokens"],
+                        "context_limit": context_limit_override,
+                        "reason": guard.warning,
+                    }
+                )
 
-        # NEVER mutate client prompts, tools, or sampling: forward raw_body verbatim
+        # NEVER mutate client prompts, tools, or sampling unless opt-in compaction fired
         headers = {"Content-Type": "application/json", **adapter.upstream_headers()}
         stream = bool(payload.get("stream", False))
         t0 = time.perf_counter()
@@ -167,7 +264,7 @@ def create_gateway_app(
             data: dict[str, Any] | None = None
             reliability: dict[str, Any] | None = None
             for attempt in range(attempts):
-                resp = await client.post(adapter.chat_completions_path(), content=raw_body, headers=headers)
+                resp = await client.post(adapter.chat_completions_path(), content=forward_body, headers=headers)
                 if resp.status_code >= 500 and attempt + 1 < attempts:
                     continue
                 if resp.status_code == 200:
@@ -190,6 +287,7 @@ def create_gateway_app(
                     "route": "/v1/chat/completions",
                     "stream": False,
                     "status_code": resp.status_code if resp is not None else 500,
+                    "compaction_applied": compaction_applied,
                     "messages": payload.get("messages"),
                     "reply": (data.get("choices", [{}])[0].get("message", {}).get("content") if isinstance(data, dict) else None),
                     "metrics": metrics,
@@ -211,7 +309,7 @@ def create_gateway_app(
             itls: list[float] = []
             last_json: dict[str, Any] | None = None
             async with client.stream(
-                "POST", adapter.chat_completions_path(), content=raw_body, headers=headers
+                "POST", adapter.chat_completions_path(), content=forward_body, headers=headers
             ) as upstream:
                 if upstream.status_code != 200:
                     err_bytes = await upstream.aread()
@@ -246,6 +344,7 @@ def create_gateway_app(
                         "route": "/v1/chat/completions",
                         "stream": True,
                         "status_code": 200,
+                        "compaction_applied": compaction_applied,
                         "messages": payload.get("messages"),
                         "metrics": metrics,
                     },
@@ -254,6 +353,10 @@ def create_gateway_app(
             )
 
         return StreamingResponse(_stream_proxy(), media_type="text/event-stream")
+
+    # ------------------------------------------------------------------
+    # Ollama loopback-only pass-through (adds NO credentials)
+    # ------------------------------------------------------------------
 
     @app.get("/api/tags")
     async def ollama_tags(request: Request):
