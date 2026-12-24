@@ -1,10 +1,56 @@
+# Models & engine binaries
 models/
 engine/
 *.gguf
 *.bin
 *.safetensors
+*.pt
+*.pth
+*.onnx
 *.zip
-__pycache__/
-.venv/
+
+# Secrets, keys, and local environment
+.env
+.env.*
+*.key
+*.pem
+*api_key*
+*api-key*
+*secret*
+*.token
+
+# Uncommitted local machine config (model/engine paths)
+configs/local.json
+configs/local.yaml
+configs/local.toml
+*.local.json
+.leanllm.local.*
+
+# Logs & raw benchmark run dumps
 *.log
+logs/
+benchmarks/runs/
+benchmarks/harness_reports/
+benchmarks/raw/
+
+# Python / Rust / build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
 target/
+
+# IDE, local agent scratch, and backups
+.vscode/
+.agent/
+.agents/
+.impeccable/
+.taste-skill/
+skills-lock.json
+*.bundle

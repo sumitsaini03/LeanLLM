@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -788,6 +789,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         f"retry={int(enable_retry)}(max=1), stream={stream_mode}"
     )
 
+    api_key = (getattr(args, "api_key", "") or os.environ.get("LEANLLM_API_KEY", "")).strip()
+    base_auth_hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
     with httpx.Client(timeout=args.timeout) as client:
         # 1. Warm-up turns (STRICTLY excluded from run record!)
         for w in range(args.warmup):
@@ -802,7 +806,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "max_tokens": 8,
                     "temperature": 0.0,
                 },
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **base_auth_hdrs},
                 stream=stream_mode,
                 timeout_s=args.timeout,
             )
@@ -841,6 +845,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "X-LeanLLM-Quant": args.quant,
                 "X-LeanLLM-KV": args.kv,
                 "X-LeanLLM-Ctx": str(args.ctx),
+                **base_auth_hdrs,
             }
 
             if args.suite == "long_session":
@@ -1087,7 +1092,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--compact-keep-recent", type=int, default=6)
     p.add_argument("--reprefill-threshold", type=float, default=0.50, help="cache_n/(cache_n+prompt_n) below this counts as reprefill.")
     p.add_argument("--tokenize-check", action="store_true", default=False, help="Query engine POST /tokenize to log exact token counts.")
-    # Output & dry-run
+    # Auth, Output & dry-run
+    p.add_argument("--api-key", default="", help="Bearer API key for llama-server (defaults to LEANLLM_API_KEY env var).")
     p.add_argument("--out-json", default="", help="Harness report path (defaults to benchmarks/harness_reports/<run_id>.json).")
     p.add_argument("--no-save-report", action="store_true", default=False)
     p.add_argument("--dry-run", action="store_true", default=False, help="Inspect plan & approx token counts without calling any server.")

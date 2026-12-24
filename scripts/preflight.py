@@ -249,7 +249,17 @@ def _read_win32_performance_info() -> _WinPerfInfo:
 def read_memory_status() -> dict[str, Any]:
     """Read Windows commit charge (GetPerformanceInfo) plus psutil RAM & swap."""
     vm = psutil.virtual_memory()
-    swap = psutil.swap_memory()
+    try:
+        swap = psutil.swap_memory()
+        swap_total_gb = round(swap.total / _GIB, 2)
+        swap_used_gb = round(swap.used / _GIB, 2)
+        swap_free_gb = round(swap.free / _GIB, 2)
+        swap_used_pct = round(float(swap.percent), 1)
+    except Exception:
+        swap_total_gb = None
+        swap_used_gb = None
+        swap_free_gb = None
+        swap_used_pct = None
     win = _read_win32_performance_info()
 
     result: dict[str, Any] = {
@@ -257,10 +267,10 @@ def read_memory_status() -> dict[str, Any]:
         "ram_used_gb": round(vm.used / _GIB, 2),
         "ram_avail_gb": round(vm.available / _GIB, 2),
         "ram_used_pct": round(float(vm.percent), 1),
-        "swap_total_gb": round(swap.total / _GIB, 2),
-        "swap_used_gb": round(swap.used / _GIB, 2),
-        "swap_free_gb": round(swap.free / _GIB, 2),
-        "swap_used_pct": round(float(swap.percent), 1),
+        "swap_total_gb": swap_total_gb,
+        "swap_used_gb": swap_used_gb,
+        "swap_free_gb": swap_free_gb,
+        "swap_used_pct": swap_used_pct,
         "win32_perf_available": win.available,
         "win32_perf_error": win.error,
         "commit_used_gb": None,

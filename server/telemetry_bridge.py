@@ -1324,12 +1324,20 @@ def parse_strata_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _upstream_auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = dict(extra or {})
+    api_key = os.environ.get("LEANLLM_API_KEY", "").strip()
+    if api_key and not any(k.lower() == "authorization" for k in headers):
+        headers["authorization"] = f"Bearer {api_key}"
+    return headers
+
+
 async def _fetch_engine_metrics(eng: str) -> dict[str, Any]:
     base_url = STATE.engine_urls[eng]
     endpoint = f"{base_url}/metrics" if eng == "llama_cpp" else f"{base_url}/v1/telemetry"
     client = STATE.get_http_client()
     try:
-        resp = await client.get(endpoint, timeout=httpx.Timeout(1.5, connect=0.35))
+        resp = await client.get(endpoint, headers=_upstream_auth_headers(), timeout=httpx.Timeout(1.5, connect=0.35))
         if resp.status_code != 200:
             return {"status": "offline", "engine": eng, "url": base_url, "http_status": resp.status_code}
         parsed = parse_prometheus_metrics(resp.text) if eng == "llama_cpp" else parse_strata_telemetry(resp.json())
@@ -2738,7 +2746,7 @@ async def _proxy_get(path: str, engine: str | None = None) -> JSONResponse:
     base_url = STATE.engine_urls[eng]
     client = STATE.get_http_client()
     try:
-        resp = await client.get(f"{base_url}{path}", timeout=httpx.Timeout(3.0, connect=0.5))
+        resp = await client.get(f"{base_url}{path}", headers=_upstream_auth_headers(), timeout=httpx.Timeout(3.0, connect=0.5))
         content_type = resp.headers.get("content-type", "")
         if "application/json" in content_type:
             return JSONResponse(status_code=resp.status_code, content=resp.json())
@@ -2797,6 +2805,7 @@ async def proxy_chat_completions(request: Request, engine: str | None = Query(de
     auth = request.headers.get("authorization")
     if auth:
         forward_headers["authorization"] = auth
+    forward_headers = _upstream_auth_headers(forward_headers)
 
     STATE.active_turns += 1
     if STATE.has_subscribers():

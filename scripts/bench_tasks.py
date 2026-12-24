@@ -1060,8 +1060,121 @@ SESSION_PINNED_FACTS = [
 
 SESSION_SYSTEM_PROMPT = (
     "You are an autonomous coding agent benchmarking LeanLLM-6GB in a long multi-turn session. "
-    "Answer concisely and follow tool schemas strictly. Never fabricate values."
+    "Answer accurately, write complete clean Python when asked for code, and follow tool schemas strictly. "
+    "Only call the search_logs tool when the user explicitly asks to search logs; otherwise respond directly in text or code. "
+    "Never fabricate values."
 )
+
+_SESSION_LONG_CODE_TASKS: list[dict[str, Any]] = [
+    {
+        "task_name": "session_code_kv_cache_manager",
+        "prompt": (
+            "Write a Python code block implementing a complete `KVCacheManager` class with docstrings and type hints:\n"
+            "- `__init__(self, capacity_mb: int)` (raise `ValueError` if `capacity_mb <= 0`)\n"
+            "- `allocate(self, slot_id: str, size_mb: int, pinned: bool = False) -> bool`: if `slot_id` exists, update its size/pinned status and mark MRU; "
+            "evict least-recently-used UNPINNED slots as needed to fit `size_mb`; return `False` without modifying state if it still cannot fit.\n"
+            "- `touch(self, slot_id: str) -> bool`: mark existing slot as MRU and return `True`, else `False`.\n"
+            "- `pin(self, slot_id: str) -> bool` and `unpin(self, slot_id: str) -> bool`\n"
+            "- `release(self, slot_id: str) -> bool`: remove slot and free its memory.\n"
+            "- `stats(self) -> dict`: return `{'used_mb': int, 'free_mb': int, 'slots': int, 'pinned_slots': int, 'evictions': int}`.\n"
+            "Return ONLY the Python code block."
+        ),
+        "deterministic_reply": "Implemented KVCacheManager with LRU eviction, pinning, and stats.",
+        "code_tests": (
+            "mgr = KVCacheManager(100)\n"
+            "assert mgr.allocate('s1', 40, pinned=True) is True\n"
+            "assert mgr.allocate('s2', 40) is True\n"
+            "assert mgr.allocate('s3', 40) is True\n"
+            "st = mgr.stats()\n"
+            "assert st['used_mb'] == 80 and st['free_mb'] == 20 and st['evictions'] == 1 and st['pinned_slots'] == 1\n"
+            "assert mgr.touch('s2') is False and mgr.touch('s3') is True\n"
+            "assert mgr.allocate('s4', 70) is False\n"
+            "assert mgr.unpin('s1') is True\n"
+            "assert mgr.allocate('s4', 70) is True\n"
+            "assert mgr.release('s4') is True and mgr.stats()['used_mb'] == 0\n"
+        ),
+    },
+    {
+        "task_name": "session_code_priority_batcher",
+        "prompt": (
+            "Write a Python code block implementing a complete `PriorityBatchScheduler` class with docstrings and type hints:\n"
+            "- `__init__(self, max_batch_tokens: int, max_batch_size: int)`\n"
+            "- `submit(self, req_id: str, tokens: int, priority: int = 0) -> None`: enqueue request (higher `priority` first, FIFO tie-break; raise `ValueError` if `tokens <= 0` or `tokens > max_batch_tokens` or duplicate active `req_id`).\n"
+            "- `cancel(self, req_id: str) -> bool`: remove queued request if present.\n"
+            "- `dispatch_next(self) -> list[str]`: greedily pack highest-priority requests (FIFO within same priority) without exceeding `max_batch_tokens` or `max_batch_size`; return list of dispatched `req_id`s.\n"
+            "- `pending_count(self) -> int` and `metrics(self) -> dict` returning `{'submitted': int, 'dispatched': int, 'cancelled': int, 'pending': int}`.\n"
+            "Return ONLY the Python code block."
+        ),
+        "deterministic_reply": "Implemented PriorityBatchScheduler with greedy token-capped packing and metrics.",
+        "code_tests": (
+            "s = PriorityBatchScheduler(max_batch_tokens=100, max_batch_size=2)\n"
+            "s.submit('r1', 60, priority=1)\n"
+            "s.submit('r2', 50, priority=5)\n"
+            "s.submit('r3', 40, priority=5)\n"
+            "s.submit('r4', 30, priority=1)\n"
+            "assert s.cancel('r4') is True and s.cancel('missing') is False\n"
+            "b1 = s.dispatch_next()\n"
+            "assert b1 == ['r2', 'r3']\n"
+            "b2 = s.dispatch_next()\n"
+            "assert b2 == ['r1']\n"
+            "assert s.pending_count() == 0\n"
+            "m = s.metrics()\n"
+            "assert m == {'submitted': 4, 'dispatched': 3, 'cancelled': 1, 'pending': 0}\n"
+        ),
+    },
+    {
+        "task_name": "session_code_telemetry_aggregator",
+        "prompt": (
+            "Write a Python code block implementing a complete `TelemetryAggregator` class with docstrings and type hints:\n"
+            "- `__init__(self, ttft_slo_ms: float = 20000.0, itl_slo_ms: float = 100.0)`\n"
+            "- `record(self, ttft_ms: float, itl_p95_ms: float, output_tokens: int, busy_ms: float) -> None`\n"
+            "- `percentile(self, values: list[float], q: float) -> float | None`: nearest-rank percentile for `0 < q <= 100`.\n"
+            "- `summary(self) -> dict`: return `{'n': int, 'ttft_p50': float|None, 'ttft_p95': float|None, 'slo_pass': int, 'fail_ttft': int, 'fail_itl': int, 'fail_both': int, 'goodput_tps': float, 'output_tps': float}` "
+            "where `output_tps = total_output_tokens / (total_busy_ms / 1000)` and `goodput_tps = slo_passing_output_tokens / (total_busy_ms / 1000)` (guaranteed `goodput_tps <= output_tps`).\n"
+            "Return ONLY the Python code block."
+        ),
+        "deterministic_reply": "Implemented TelemetryAggregator with nearest-rank percentiles and goodput invariant.",
+        "code_tests": (
+            "agg = TelemetryAggregator(ttft_slo_ms=20000.0, itl_slo_ms=100.0)\n"
+            "agg.record(1000.0, 60.0, 100, 10000.0)\n"
+            "agg.record(25000.0, 60.0, 50, 10000.0)\n"
+            "agg.record(2000.0, 120.0, 50, 10000.0)\n"
+            "agg.record(25000.0, 150.0, 50, 10000.0)\n"
+            "sm = agg.summary()\n"
+            "assert sm['n'] == 4 and sm['slo_pass'] == 1 and sm['fail_ttft'] == 1 and sm['fail_itl'] == 1 and sm['fail_both'] == 1\n"
+            "assert abs(sm['output_tps'] - 6.25) < 1e-6 and abs(sm['goodput_tps'] - 2.5) < 1e-6\n"
+            "assert sm['goodput_tps'] <= sm['output_tps']\n"
+        ),
+    },
+    {
+        "task_name": "session_code_task_dag",
+        "prompt": (
+            "Write a Python code block implementing a complete `TaskDAG` class with docstrings and type hints:\n"
+            "- `__init__(self)`\n"
+            "- `add_task(self, name: str, duration_ms: float, deps: list[str] | None = None) -> None`: register task with non-negative duration and optional prerequisite names.\n"
+            "- `execution_waves(self) -> list[list[str]]`: return parallel execution waves (each wave sorted lexicographically; tasks run in the earliest wave after all their `deps` finish). Raise `ValueError` on missing dependency or cycle.\n"
+            "- `critical_path_ms(self) -> float`: total duration along the longest dependency chain (raise `ValueError` on missing dep or cycle).\n"
+            "Return ONLY the Python code block."
+        ),
+        "deterministic_reply": "Implemented TaskDAG with wave scheduling, cycle detection, and critical path calculation.",
+        "code_tests": (
+            "dag = TaskDAG()\n"
+            "dag.add_task('a', 10.0)\n"
+            "dag.add_task('b', 25.0, ['a'])\n"
+            "dag.add_task('c', 15.0, ['a'])\n"
+            "dag.add_task('d', 5.0, ['b', 'c'])\n"
+            "assert dag.execution_waves() == [['a'], ['b', 'c'], ['d']]\n"
+            "assert abs(dag.critical_path_ms() - 40.0) < 1e-6\n"
+            "cyc = TaskDAG()\n"
+            "cyc.add_task('x', 1.0, ['y']); cyc.add_task('y', 1.0, ['x'])\n"
+            "try:\n"
+            "    cyc.execution_waves()\n"
+            "    raise AssertionError('expected ValueError')\n"
+            "except ValueError:\n"
+            "    pass\n"
+        ),
+    },
+]
 
 
 def _make_repo_snippet_turn(turn_idx: int, target_tokens_per_turn: int) -> tuple[str, str]:
@@ -1090,23 +1203,25 @@ def build_long_session_plan(
 ) -> tuple[str, list[str], list[dict[str, Any]]]:
     """Build a 50+ turn growing coding agent session plan reaching ~session_max_tokens.
 
-    Returns `(system_prompt, pinned_facts, steps)`.
-    Each step has `task_name`, `category`, `user_msg`, `deterministic_reply`, `max_tokens`,
-    and grader fields (`check_contains`, `check_json_constraints`, `expect_tool`, etc.).
+    Sends IDENTICAL `tools` (`SEARCH_LOGS_TOOL`) and system prompt on EVERY turn so
+    KV prefix caching stays warm across tool-call boundaries (`cache_n > 0` after tool calls).
+    Includes long-output coding tasks with executable unit tests and generous token budgets
+    for thinking-enabled runs.
     """
     if total_turns < 1:
         raise ValueError("total_turns must be >= 1")
-    # Allocate ~82% of session_max_tokens across context-patch turns so peak stays safely inside -c 32768
-    patch_turns = max(1, int(round(total_turns * 0.72)))
-    base_overhead = estimate_tokens(SESSION_SYSTEM_PROMPT, kind="prose") + 80
+    # Allocate ~80% of session_max_tokens across context-patch turns so peak stays safely inside -c 32768
+    patch_turns = max(1, int(round(total_turns * 0.68)))
+    base_overhead = estimate_tokens(SESSION_SYSTEM_PROMPT, kind="prose") + 160
     per_patch_tok = max(180, min(720, int(((session_max_tokens * 0.80) - base_overhead) / patch_turns)))
 
-    # Plant verifiable session facts early (turn 2, turn 12) so later recall turns verify memory/compaction
+    # Plant verifiable session facts early (turn 2, turn ~N/4) so later recall turns verify memory/compaction
     planted_facts = {
         2: ("PIN_EARLY_TOKEN=NOVA-7319", "NOVA-7319"),
         max(3, total_turns // 4): ("PIN_MID_TOKEN=QUASAR-4821", "QUASAR-4821"),
     }
 
+    code_task_idx = 0
     steps: list[dict[str, Any]] = []
     for idx in range(1, total_turns + 1):
         if idx in planted_facts:
@@ -1118,9 +1233,9 @@ def build_long_session_plan(
                 "task_name": f"session_plant_t{idx:02d}",
                 "user_msg": {"role": "user", "content": f"Remember {fact_kv}\n{patch_txt}"},
                 "deterministic_reply": f"Noted {fact_kv}. {ack}",
-                "max_tokens": 48,
+                "max_tokens": 512,
                 "check_contains": ack,
-                "tools": None,
+                "tools": SEARCH_LOGS_TOOL,
             })
         elif idx % 10 == 0:
             # Multi-arg structured tool call every 10th turn
@@ -1135,9 +1250,23 @@ def build_long_session_plan(
                     ),
                 },
                 "deterministic_reply": f"Called search_logs for turn_{idx:02d}.",
-                "max_tokens": 128,
+                "max_tokens": 512,
                 "expect_tool": "search_logs",
                 "expect_tool_args": {"pattern": f"turn_{idx:02d}", "min_severity": "INFO", "max_results": 10},
+                "tools": SEARCH_LOGS_TOOL,
+            })
+        elif idx % 15 == 8:
+            # Long-output coding task with executable unit-test verification
+            ct = _SESSION_LONG_CODE_TASKS[code_task_idx % len(_SESSION_LONG_CODE_TASKS)]
+            code_task_idx += 1
+            steps.append({
+                "turn_idx": idx,
+                "category": "session_code",
+                "task_name": f"{ct['task_name']}_t{idx:02d}",
+                "user_msg": {"role": "user", "content": ct["prompt"]},
+                "deterministic_reply": ct["deterministic_reply"],
+                "max_tokens": 1536,
+                "code_tests": ct["code_tests"],
                 "tools": SEARCH_LOGS_TOOL,
             })
         elif idx % 10 == 5 and idx >= 15:
@@ -1151,9 +1280,9 @@ def build_long_session_plan(
                     "content": "What is the value of PIN_VRAM_LIMIT_MB from the pinned facts? Reply ONLY with the integer.",
                 },
                 "deterministic_reply": "6144",
-                "max_tokens": 48,
+                "max_tokens": 512,
                 "check_contains": "6144",
-                "tools": None,
+                "tools": SEARCH_LOGS_TOOL,
             })
         elif idx == total_turns or (idx >= 20 and idx % 12 == 0):
             # Deep recall of planted early token (tests long-context retrieval OR sliding summary!)
@@ -1166,9 +1295,9 @@ def build_long_session_plan(
                     "content": "What exact token was stored in PIN_EARLY_TOKEN earlier in this session? Reply ONLY with the token.",
                 },
                 "deterministic_reply": "NOVA-7319",
-                "max_tokens": 64,
+                "max_tokens": 512,
                 "check_contains": "NOVA-7319",
-                "tools": None,
+                "tools": SEARCH_LOGS_TOOL,
             })
         elif idx % 10 == 7:
             # Strict multi-constraint JSON checkpoint
@@ -1183,13 +1312,13 @@ def build_long_session_plan(
                     ),
                 },
                 "deterministic_reply": json.dumps({"turn": idx, "port": 8787, "kv_matched": True}),
-                "max_tokens": 96,
+                "max_tokens": 512,
                 "check_json_constraints": {
                     "exact_keys": ["turn", "port", "kv_matched"],
                     "require_no_fences": True,
                     "equals": {"turn": idx, "port": 8787, "kv_matched": True},
                 },
-                "tools": None,
+                "tools": SEARCH_LOGS_TOOL,
             })
         else:
             patch_txt, ack = _make_repo_snippet_turn(idx, per_patch_tok)
@@ -1199,9 +1328,9 @@ def build_long_session_plan(
                 "task_name": f"session_patch_t{idx:02d}",
                 "user_msg": {"role": "user", "content": patch_txt},
                 "deterministic_reply": ack,
-                "max_tokens": 32,
+                "max_tokens": 512,
                 "check_contains": ack,
-                "tools": None,
+                "tools": SEARCH_LOGS_TOOL,
             })
 
     return SESSION_SYSTEM_PROMPT, list(SESSION_PINNED_FACTS), steps
