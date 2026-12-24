@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "leanllm"
+version = "0.1.0"
+description = "One local gateway and truthful telemetry layer for llama.cpp, Ollama, and OpenAI-compatible LLM servers on constrained GPUs."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Sumit Saini", email = "219871794+sumitsaini03@users.noreply.github.com"}
+]
+dependencies = [
+    "fastapi>=0.110.0",
+    "uvicorn[standard]>=0.27.0",
+    "httpx>=0.27.0",
+    "psutil>=5.9.0",
+]
+
+[project.optional-dependencies]
+gpu = ["nvidia-ml-py>=12.0.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+leanllm = "leanllm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["leanllm*", "server*", "scripts*"]
+exclude = ["benchmarks*", "docs*", "assets*", "configs*"]

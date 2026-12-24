@@ -535,8 +535,76 @@ def summarize_run_turns(
     }
 
 
+FINGERPRINT_COMPARE_KEYS: tuple[str, ...] = (
+    "engine",
+    "model",
+    "quant",
+    "kv",
+    "ctx",
+    "ub",
+    "cram",
+    "ctxcp",
+    "cms",
+    "reasoning",
+    "reasoning_budget",
+    "reasoning_preserve",
+    "reasoning_budget_message",
+    "max_tokens",
+    "temperature",
+    "top_k",
+    "top_p",
+    "min_p",
+    "repeat_penalty",
+)
+
+
+def _fp_value(fp: dict[str, Any], key: str) -> Any:
+    if key in fp and fp[key] is not None:
+        return fp[key]
+    flags = fp.get("flags")
+    if isinstance(flags, dict) and key in flags and flags[key] is not None:
+        return flags[key]
+    return None
+
+
+def evaluate_all_turns_ttft_gate(
+    turns: list[dict[str, Any]],
+    *,
+    threshold_ms: float = 20000.0,
+) -> dict[str, Any]:
+    """Gate TTFT P95 across ALL turns (including slow re-reads, never excluding cache misses)."""
+    ttfts = [
+        float(t["ttft_ms"])
+        for t in turns
+        if isinstance(t, dict) and t.get("ttft_ms") is not None
+    ]
+    if not ttfts:
+        return {
+            "passed": False,
+            "all_turns_n": 0,
+            "all_turns_ttft_p95_ms": None,
+            "threshold_ms": threshold_ms,
+            "slow_turns_over_threshold": 0,
+            "reason": "no_turns_recorded",
+        }
+    bundle = percentile_bundle(ttfts)
+    p95 = bundle["p95"]
+    slow_n = sum(1 for v in ttfts if v > threshold_ms)
+    passed = (p95 is not None) and (p95 <= threshold_ms)
+    return {
+        "passed": passed,
+        "all_turns_n": len(ttfts),
+        "all_turns_ttft_p50_ms": bundle["p50"],
+        "all_turns_ttft_p95_ms": p95,
+        "all_turns_ttft_p99_ms": bundle["p99"],
+        "threshold_ms": threshold_ms,
+        "slow_turns_over_threshold": slow_n,
+        "reason": None if passed else f"all_turns_ttft_p95_ms ({p95}) > {threshold_ms}",
+    }
+
+
 def compare_run_summaries(run_a: dict[str, Any], run_b: dict[str, Any]) -> dict[str, Any]:
-    """Compare run_a (before) vs run_b (after) with exact % change."""
+    """Compare run_a (before) vs run_b (after) with exact % change and full fingerprint mismatch check."""
     sa = run_a.get("summary") or {}
     sb = run_b.get("summary") or {}
 
@@ -559,9 +627,17 @@ def compare_run_summaries(run_a: dict[str, Any], run_b: dict[str, Any]) -> dict[
 
     fp_a = run_a.get("fingerprint") or {}
     fp_b = run_b.get("fingerprint") or {}
+    core_keys = ("engine", "model", "quant")
     mismatch_fields = [
-        k for k in ("engine", "model", "quant")
-        if fp_a.get(k) and fp_b.get(k) and fp_a.get(k) != fp_b.get(k)
+        k for k in core_keys
+        if _fp_value(fp_a, k) is not None and _fp_value(fp_b, k) is not None and _fp_value(fp_a, k) != _fp_value(fp_b, k)
+    ]
+    flag_mismatches = [
+        k for k in FINGERPRINT_COMPARE_KEYS
+        if k not in core_keys
+        and _fp_value(fp_a, k) is not None
+        and _fp_value(fp_b, k) is not None
+        and _fp_value(fp_a, k) != _fp_value(fp_b, k)
     ]
 
     return {
@@ -572,7 +648,10 @@ def compare_run_summaries(run_a: dict[str, Any], run_b: dict[str, Any]) -> dict[
         "before_fp": fp_a,
         "after_fp": fp_b,
         "mismatch_fields": mismatch_fields,
+        "flag_mismatches": flag_mismatches,
+        "all_mismatches": mismatch_fields + flag_mismatches,
         "cross_config_warning": bool(mismatch_fields),
+        "config_mismatch_warning": bool(mismatch_fields or flag_mismatches),
         "metrics": [
             entry("TTFT P50", (sa.get("ttft") or {}).get("p50"), (sb.get("ttft") or {}).get("p50"), "ms", True),
             entry("TTFT P95", (sa.get("ttft") or {}).get("p95"), (sb.get("ttft") or {}).get("p95"), "ms", True),

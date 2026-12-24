@@ -1324,10 +1324,34 @@ def parse_strata_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _resolve_engine_api_key() -> str:
+    key_file = os.environ.get("LEANLLM_API_KEY_FILE", "").strip()
+    if key_file:
+        from server.security import load_engine_key_file
+        return load_engine_key_file(key_file, repo_root=REPO_ROOT)
+    return os.environ.get("LEANLLM_API_KEY", "").strip()
+
+
+def _verify_bridge_v1_request(request: Request) -> None:
+    """Require caller's own gateway token on /v1/* whenever auth is configured; validate Host & Origin."""
+    from server.security import GatewaySecurityConfig
+    gw_token = os.environ.get("LEANLLM_GATEWAY_TOKEN", "").strip()
+    engine_key = _resolve_engine_api_key()
+    port = int(os.environ.get("LEANLLM_PORT", "8787"))
+    sec = GatewaySecurityConfig(bind_host="127.0.0.1", port=port, gateway_token=gw_token or engine_key or None)
+    if not sec.check_host(request.headers.get("host")):
+        raise HTTPException(status_code=403, detail="Invalid Host header")
+    if not sec.check_origin(request.headers.get("origin")):
+        raise HTTPException(status_code=403, detail="Disallowed Origin header")
+    if gw_token or engine_key:
+        if not sec.verify_v1_caller(request.headers.get("authorization"), request.headers.get("x-api-key")):
+            raise HTTPException(status_code=401, detail="Missing or invalid LeanLLM gateway token")
+
+
 def _upstream_auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     headers = dict(extra or {})
-    api_key = os.environ.get("LEANLLM_API_KEY", "").strip()
-    if api_key and not any(k.lower() == "authorization" for k in headers):
+    api_key = _resolve_engine_api_key()
+    if api_key:
         headers["authorization"] = f"Bearer {api_key}"
     return headers
 
@@ -2764,7 +2788,8 @@ async def proxy_health(engine: str | None = Query(default=None)) -> JSONResponse
 
 
 @app.get("/v1/models")
-async def proxy_models(engine: str | None = Query(default=None)) -> JSONResponse:
+async def proxy_models(request: Request, engine: str | None = Query(default=None)) -> JSONResponse:
+    _verify_bridge_v1_request(request)
     return await _proxy_get("/v1/models", engine)
 
 
@@ -2775,6 +2800,7 @@ async def proxy_props(engine: str | None = Query(default=None)) -> JSONResponse:
 
 @app.post("/v1/chat/completions")
 async def proxy_chat_completions(request: Request, engine: str | None = Query(default=None)) -> Any:
+    _verify_bridge_v1_request(request)
     header_eng = request.headers.get("x-leanllm-engine")
     eng = STATE.normalize_engine(engine or header_eng)
     base_url = STATE.engine_urls[eng]

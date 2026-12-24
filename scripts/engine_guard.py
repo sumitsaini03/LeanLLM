@@ -852,6 +852,15 @@ def _run_monitor_loop(
 
     try:
         with JsonlHeartbeatLogger(log_jsonl) as logger:
+            start_ev = logger.write_event(
+                "guard_start",
+                mode=mode,
+                pid=pid,
+                health_url=health_url,
+                interval_s=interval_s,
+                duration_s=duration_s,
+            )
+            events.append(start_ev)
             if pin_path:
                 pin_res = verify_engine_pin(pin_path)
                 if pin_res["status"] != "pass":
