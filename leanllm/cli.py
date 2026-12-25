@@ -507,6 +507,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     engine_exe = args.engine_exe or local_cfg.get("engine_exe") or "llama-server"
     lora_path = args.lora or local_cfg.get("lora_path")
+    frozen_lora_enabled = bool(be_flags.get("lora_enabled", False))
+    actual_lora_enabled = bool(lora_path)
+    if config_source.startswith("frozen") and actual_lora_enabled != frozen_lora_enabled:
+        if args.lora:
+            overridden_fields = sorted(set(overridden_fields) | {"lora_enabled"})
+            config_source = "frozen+override"
+            print(
+                f"[WARN] CLI --lora overrides frozen lora_enabled={frozen_lora_enabled} -> {actual_lora_enabled}; "
+                "recomputing config_hash (frozen gates invalidated for this run).",
+                file=sys.stderr,
+            )
+        else:
+            raise SystemExit(
+                f"Error: frozen config expects backend_flags.lora_enabled={frozen_lora_enabled}, "
+                f"but local config resolved lora_enabled={actual_lora_enabled}. "
+                "Update local.json, pass --lora explicitly, or pass --ignore-frozen."
+            )
     engine_cmd = profile.to_llama_server_args(
         model_path=model_path,
         engine_exe=engine_exe,
