@@ -264,20 +264,33 @@ def _profile_dict_to_engine_args(profile_dict: dict[str, Any]) -> dict[str, Any]
 
 def canonical_config_hash(effective_config: dict[str, Any]) -> tuple[str, str]:
     """Return (16-hex prefix, full 64-hex SHA-256) matching CONTRACTS_RUNTIME.md §2.2."""
+    norm_cfg = effective_config
+    if "engine_args" in effective_config and isinstance(effective_config.get("engine_args"), (list, tuple)):
+        cmd_has_lora = _cmd_has_lora(effective_config["engine_args"])
+        raw_bf = dict(effective_config.get("backend_flags") or {})
+        if "lora_enabled" in raw_bf and isinstance(raw_bf["lora_enabled"], bool):
+            if raw_bf["lora_enabled"] != cmd_has_lora:
+                raise ValueError(
+                    f"backend_flags['lora_enabled']={raw_bf['lora_enabled']} disagrees with engine argv --lora presence ({cmd_has_lora})"
+                )
+        else:
+            raw_bf["lora_enabled"] = cmd_has_lora
+            norm_cfg = {**effective_config, "backend_flags": raw_bf}
+
     try:
         from leanllm.freeze import compute_config_hash_full as _rt_hash_full  # type: ignore[attr-defined]
 
-        full = str(_rt_hash_full(effective_config))
+        full = str(_rt_hash_full(norm_cfg))
         return full[:16], full
     except (ImportError, AttributeError):
         pass
 
-    if "engine_args" in effective_config or "backend_type" in effective_config:
-        backend_type = str(effective_config.get("backend_type") or "llamacpp")
-        raw_ea = effective_config.get("engine_args") or {}
+    if "engine_args" in norm_cfg or "backend_type" in norm_cfg:
+        backend_type = str(norm_cfg.get("backend_type") or "llamacpp")
+        raw_ea = norm_cfg.get("engine_args") or {}
         engine_args, lora_from_argv = _normalize_argv_to_dict(raw_ea)
-        req_defaults = dict(effective_config.get("request_defaults") or {})
-        raw_bf = dict(effective_config.get("backend_flags") or {})
+        req_defaults = dict(norm_cfg.get("request_defaults") or {})
+        raw_bf = dict(norm_cfg.get("backend_flags") or {})
         backend_flags = {
             "allow_compaction": bool(raw_bf.get("allow_compaction", False)),
             "allow_nonstream_retry": bool(raw_bf.get("allow_nonstream_retry", False)),
@@ -287,8 +300,8 @@ def canonical_config_hash(effective_config: dict[str, Any]) -> tuple[str, str]:
         }
     else:
         backend_type = "llamacpp"
-        engine_args = _profile_dict_to_engine_args(effective_config)
-        req_defaults = profile_to_request_defaults(effective_config)
+        engine_args = _profile_dict_to_engine_args(norm_cfg)
+        req_defaults = profile_to_request_defaults(norm_cfg)
         backend_flags = {
             "allow_compaction": False,
             "allow_nonstream_retry": False,
@@ -308,6 +321,10 @@ def canonical_config_hash(effective_config: dict[str, Any]) -> tuple[str, str]:
     return full[:16], full
 
 
+def _cmd_has_lora(cmd: list[str] | tuple[Any, ...]) -> bool:
+    return any(str(tok) == "--lora" or str(tok).startswith("--lora=") for tok in cmd)
+
+
 def parse_engine_fingerprint_compat(
     cmd: list[str],
     *,
@@ -315,10 +332,14 @@ def parse_engine_fingerprint_compat(
     request_defaults: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read actual flags from launched argv (never hardcoded defaults or 0) + cross-check /props."""
+    lora_enabled = _cmd_has_lora(cmd)
     try:
         from leanllm.config import parse_engine_fingerprint as _rt_fp  # type: ignore[attr-defined]
 
-        return dict(_rt_fp(cmd, props=props, request_defaults=request_defaults))
+        fp = dict(_rt_fp(cmd, props=props, request_defaults=request_defaults))
+        if not isinstance(fp.get("lora_enabled"), bool):
+            fp["lora_enabled"] = lora_enabled
+        return fp
     except (ImportError, AttributeError):
         pass
 
@@ -462,6 +483,72 @@ def decide_phase2_winners_compat(exps: dict[str, dict[str, Any]]) -> tuple[Any, 
     return decide_phase2_winners(**kwargs)
 
 
+def _extract_lora_signals_from_experiment(exp_key: str, data: dict[str, Any]) -> list[tuple[str, bool]]:
+    signals: list[tuple[str, bool]] = []
+    bf = data.get("backend_flags")
+    if isinstance(bf, dict) and isinstance(bf.get("lora_enabled"), bool):
+        signals.append((f"{exp_key}.backend_flags.lora_enabled", bf["lora_enabled"]))
+    fp = data.get("fingerprint")
+    if isinstance(fp, dict) and isinstance(fp.get("lora_enabled"), bool):
+        signals.append((f"{exp_key}.fingerprint.lora_enabled", fp["lora_enabled"]))
+    if isinstance(data.get("engine_cmd"), list):
+        signals.append((f"{exp_key}.engine_cmd", _cmd_has_lora(data["engine_cmd"])))
+    for arm_name in ("arm_a", "arm_b"):
+        arm = data.get(arm_name)
+        if not isinstance(arm, dict):
+            continue
+        abf = arm.get("backend_flags")
+        if isinstance(abf, dict) and isinstance(abf.get("lora_enabled"), bool):
+            signals.append((f"{exp_key}.{arm_name}.backend_flags.lora_enabled", abf["lora_enabled"]))
+        afp = arm.get("fingerprint")
+        if isinstance(afp, dict) and isinstance(afp.get("lora_enabled"), bool):
+            signals.append((f"{exp_key}.{arm_name}.fingerprint.lora_enabled", afp["lora_enabled"]))
+        if isinstance(arm.get("engine_cmd"), list):
+            signals.append((f"{exp_key}.{arm_name}.engine_cmd", _cmd_has_lora(arm["engine_cmd"])))
+    return signals
+
+
+def derive_experiments_backend_flags(
+    exps: dict[str, dict[str, Any]],
+    *,
+    explicit_lora_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Derive canonical backend_flags strictly from experiment metadata; never assume lora_enabled=False."""
+    all_signals: list[tuple[str, bool]] = []
+    for exp_key, _filename in REQUIRED_EXPERIMENT_SPECS:
+        data = exps.get(exp_key)
+        if not isinstance(data, dict):
+            raise ValueError(f"Missing experiment payload for {exp_key}")
+        all_signals.extend(_extract_lora_signals_from_experiment(exp_key, data))
+
+    observed_values = {val for _src, val in all_signals}
+    if len(observed_values) > 1:
+        detail = ", ".join(f"{src}={val}" for src, val in all_signals)
+        raise ValueError(f"Experiments disagree on lora_enabled: {detail}")
+
+    if len(observed_values) == 1:
+        derived_lora = next(iter(observed_values))
+        if explicit_lora_enabled is not None and explicit_lora_enabled != derived_lora:
+            raise ValueError(
+                f"CLI lora_enabled={explicit_lora_enabled} conflicts with experiment metadata lora_enabled={derived_lora}"
+            )
+        lora_enabled = derived_lora
+    else:
+        if explicit_lora_enabled is None:
+            raise ValueError(
+                "Experiment files do not record lora_enabled; re-run tuning or pass --lora-enabled / --no-lora-enabled explicitly."
+            )
+        lora_enabled = bool(explicit_lora_enabled)
+
+    return {
+        "allow_compaction": False,
+        "allow_nonstream_retry": False,
+        "context_limit_override": None,
+        "lora_enabled": lora_enabled,
+        "request_timeout_s": 600.0,
+    }
+
+
 def build_frozen_manifest_compat(
     profile: Any,
     decisions: list[dict[str, Any]],
@@ -474,18 +561,12 @@ def build_frozen_manifest_compat(
 ) -> dict[str, Any]:
     from leanllm.freeze import build_frozen_manifest
 
+    if not isinstance(backend_flags, dict) or not isinstance(backend_flags.get("lora_enabled"), bool):
+        raise ValueError("build_frozen_manifest_compat requires explicit backend_flags with bool 'lora_enabled'")
+
     prof_dict = profile.fingerprint()
     req_d = dict(request_defaults or profile_to_request_defaults(prof_dict))
-    bf_d = dict(
-        backend_flags
-        or {
-            "allow_compaction": False,
-            "allow_nonstream_retry": False,
-            "context_limit_override": None,
-            "lora_enabled": False,
-            "request_timeout_s": 600.0,
-        }
-    )
+    bf_d = dict(backend_flags)
     pin_path = engine_pin_path or (REPO_ROOT / "configs" / "engine_pin.json")
     pin_sha = sha256_file(pin_path) if pin_path.is_file() else None
 

@@ -123,6 +123,8 @@ def _valid_experiment_json(exp: str, arm_a_name: str, arm_b_name: str, pairs: in
         "timestamp_utc": "2026-12-25T01:00:00Z",
         "pairs": pairs,
         "pair_order": ["A1", "B1", "A2", "B2", "A3", "B3"][: pairs * 2],
+        "backend_flags": {"lora_enabled": False},
+        "fingerprint": {"lora_enabled": False},
         "arm_a": {"name": arm_a_name, "summary": summary_a, "runs": []},
         "arm_b": {"name": arm_b_name, "summary": summary_b, "runs": []},
     }
@@ -712,3 +714,209 @@ def test_d14_ps1_scripts_clean_and_check_exitcode(script_name: str) -> None:
         assert "--fake-backend" not in text
         assert "evaluate_g5_d2.py" in text
         assert "G8" in text
+
+
+# ---------------------------------------------------------------------------
+# W4-BUG-1: freeze_config & run_phase2_tuning derive lora_enabled truthfully
+# ---------------------------------------------------------------------------
+
+
+def _w4_experiment_json(
+    exp: str,
+    arm_a_name: str,
+    arm_b_name: str,
+    *,
+    lora_enabled: bool | None = True,
+    summary_a_override: dict[str, Any] | None = None,
+    summary_b_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    data = _valid_experiment_json(exp, arm_a_name, arm_b_name, pairs=3)
+    if summary_a_override:
+        data["arm_a"]["summary"].update(summary_a_override)
+    if summary_b_override:
+        data["arm_b"]["summary"].update(summary_b_override)
+    if lora_enabled is not None:
+        data["backend_flags"] = {
+            "allow_compaction": False,
+            "allow_nonstream_retry": False,
+            "context_limit_override": None,
+            "lora_enabled": lora_enabled,
+            "request_timeout_s": 600.0,
+        }
+        data["fingerprint"] = {"lora_enabled": lora_enabled}
+        data["arm_a"]["fingerprint"] = {"lora_enabled": lora_enabled}
+        data["arm_b"]["fingerprint"] = {"lora_enabled": lora_enabled}
+    else:
+        data.pop("backend_flags", None)
+        data.pop("fingerprint", None)
+        data["arm_a"].pop("fingerprint", None)
+        data["arm_b"].pop("fingerprint", None)
+    return data
+
+
+def _write_w4_winning_set(log_dir: Path, *, lora_map: dict[str, bool | None]) -> None:
+    specs = [
+        ("phase2_t1_cram.json", "t1_cram", "cram512", "cram0",
+         {"median_ttft_p95_ms": 12578.3, "median_mean_cache_n": 11250.0},
+         {"median_ttft_p95_ms": 11264.0, "median_mean_cache_n": 11222.4}),
+        ("phase2_t2_preserve.json", "t2_preserve", "no_preserve", "preserve_on",
+         {"median_mean_cache_n": 11197.0, "vram_peak_max_mb": 4421.0},
+         {"median_mean_cache_n": 11286.3, "vram_peak_max_mb": 4421.0}),
+        ("phase2_t3_budget.json", "t3_budget", "budget256", "budget1024",
+         {"code_passed_total": 9, "median_ttft_p95_ms": 12984.9},
+         {"code_passed_total": 8, "median_ttft_p95_ms": 12205.9}),
+        ("phase2_t4_sampling.json", "t4_sampling", "topk0_old", "topk20_card",
+         {"tool_parsed_total": 9, "code_passed_total": 9},
+         {"tool_parsed_total": 9, "code_passed_total": 9}),
+    ]
+    for fname, exp, aa, ab, ov_a, ov_b in specs:
+        (log_dir / fname).write_text(
+            json.dumps(_w4_experiment_json(exp, aa, ab, lora_enabled=lora_map[exp], summary_a_override=ov_a, summary_b_override=ov_b)),
+            encoding="utf-8",
+        )
+
+
+def test_w4_freeze_derives_lora_enabled_and_matches_cli_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from leanllm.cli import main as cli_main
+
+    log_dir = tmp_path / "w4_logs"
+    log_dir.mkdir()
+    out_file = tmp_path / "frozen_v010.json"
+    _write_w4_winning_set(
+        log_dir,
+        lora_map={"t1_cram": True, "t2_preserve": True, "t3_budget": True, "t4_sampling": True},
+    )
+
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "freeze_config.py"), "--log-dir", str(log_dir), "--out", str(out_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    manifest = json.loads(out_file.read_text(encoding="utf-8"))
+    assert manifest["backend_flags"]["lora_enabled"] is True
+    assert manifest["config_hash"] == "41b7651d5e712be3"
+
+    rc = cli_main(["run", "--model", "m.gguf", "--lora", "l.gguf", "--frozen-config", str(out_file), "--dry-run"])
+    assert rc == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["config_hash"] == manifest["config_hash"]
+
+
+def test_w4_freeze_fails_hard_on_lora_disagreement_or_missing_without_flag(tmp_path: Path) -> None:
+    # 1. Disagreement across experiments -> exit 1, no output written
+    log_dis = tmp_path / "disagree"
+    log_dis.mkdir()
+    out_dis = tmp_path / "out_dis.json"
+    _write_w4_winning_set(
+        log_dis,
+        lora_map={"t1_cram": True, "t2_preserve": False, "t3_budget": True, "t4_sampling": True},
+    )
+    p_dis = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "freeze_config.py"), "--log-dir", str(log_dis), "--out", str(out_dis)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_dis.returncode == 1
+    assert not out_dis.exists()
+
+    # 2. Missing lora_enabled across legacy files without explicit flag -> exit 1, no output written
+    log_miss = tmp_path / "missing"
+    log_miss.mkdir()
+    out_miss = tmp_path / "out_miss.json"
+    _write_w4_winning_set(
+        log_miss,
+        lora_map={"t1_cram": None, "t2_preserve": None, "t3_budget": None, "t4_sampling": None},
+    )
+    p_miss = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "freeze_config.py"), "--log-dir", str(log_miss), "--out", str(out_miss)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_miss.returncode == 1
+    assert not out_miss.exists()
+
+    # 3. Legacy files + explicit --lora-enabled -> exit 0, hash == 41b7651d5e712be3
+    p_exp = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "freeze_config.py"),
+            "--log-dir", str(log_miss),
+            "--out", str(out_miss),
+            "--lora-enabled",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_exp.returncode == 0, p_exp.stderr
+    m_exp = json.loads(out_miss.read_text(encoding="utf-8"))
+    assert m_exp["backend_flags"]["lora_enabled"] is True
+    assert m_exp["config_hash"] == "41b7651d5e712be3"
+
+    # 4. Experiments record lora_enabled=True + conflicting --no-lora-enabled -> exit 1
+    log_conf = tmp_path / "conflict"
+    log_conf.mkdir()
+    out_conf = tmp_path / "out_conf.json"
+    _write_w4_winning_set(
+        log_conf,
+        lora_map={"t1_cram": True, "t2_preserve": True, "t3_budget": True, "t4_sampling": True},
+    )
+    p_conf = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "freeze_config.py"),
+            "--log-dir", str(log_conf),
+            "--out", str(out_conf),
+            "--no-lora-enabled",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_conf.returncode == 1
+    assert not out_conf.exists()
+
+
+def test_w4_tuning_stamps_lora_enabled_in_fp_backend_flags_and_hash(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from leanllm.cli import main as cli_main
+
+    log_dir = tmp_path / "tune_lora"
+    log_dir.mkdir()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "run_phase2_tuning.py"),
+            "--exp", "t1_cram",
+            "--pairs", "3",
+            "--log-dir", str(log_dir),
+            "--fake-backend",
+            "--lora", "fake-lora.gguf",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads((log_dir / "phase2_t1_cram.json").read_text(encoding="utf-8"))
+    assert data["backend_flags"]["lora_enabled"] is True
+    assert data["arm_a"]["backend_flags"]["lora_enabled"] is True
+    assert data["arm_b"]["backend_flags"]["lora_enabled"] is True
+    assert data["arm_a"]["fingerprint"]["lora_enabled"] is True
+    assert data["arm_b"]["fingerprint"]["lora_enabled"] is True
+
+    winner_cram = 512 if data["winner_arm"] == "arm_a" else 0
+    rc = cli_main([
+        "run",
+        "--model", "m.gguf",
+        "--lora", "fake-lora.gguf",
+        "--ignore-frozen",
+        "--cache-ram", str(winner_cram),
+        "--dry-run",
+    ])
+    assert rc == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert data["winner_config_hash"] == dry["config_hash"]

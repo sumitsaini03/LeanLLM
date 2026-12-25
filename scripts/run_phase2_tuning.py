@@ -594,17 +594,33 @@ def _run_variant(
     variant_label: str,
     log_dir: Path,
     fake_backend: bool = False,
+    lora_path: str | None = None,
     port: int = 8080,
-) -> tuple[dict[str, Any], dict[str, Any], str, str, list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, str, list[dict[str, Any]]]:
     req_defaults = profile_to_request_defaults(profile.fingerprint())
     req_defaults.update({k: v for k, v in sampling.items() if k in req_defaults})
     turns_path = log_dir / f"phase2_{variant_label}_turns.jsonl"
     raw_files: list[dict[str, Any]] = []
 
     if fake_backend:
-        cmd = profile.to_llama_server_args(model_path="fake.gguf", engine_exe="llama-server", host="127.0.0.1", port=port)
+        cmd = profile.to_llama_server_args(
+            model_path="fake.gguf",
+            engine_exe="llama-server",
+            lora_path=lora_path,
+            host="127.0.0.1",
+            port=port,
+        )
+        lora_enabled = any(str(t) == "--lora" or str(t).startswith("--lora=") for t in cmd)
+        backend_flags: dict[str, Any] = {
+            "allow_compaction": False,
+            "allow_nonstream_retry": False,
+            "context_limit_override": None,
+            "lora_enabled": lora_enabled,
+            "request_timeout_s": 600.0,
+        }
         fp = parse_engine_fingerprint_compat(cmd, props={"default_generation_settings": {"n_ctx": profile.ctx_size}, "total_slots": 1}, request_defaults=req_defaults)
-        h16, h64 = canonical_config_hash({"backend_type": "llamacpp", "engine_args": cmd, "request_defaults": req_defaults, "backend_flags": {}})
+        fp["lora_enabled"] = lora_enabled
+        h16, h64 = canonical_config_hash({"backend_type": "llamacpp", "engine_args": cmd, "request_defaults": req_defaults, "backend_flags": backend_flags})
         with _make_fake_streaming_client(steps) as client:
             run_data = _run_session(
                 client,
@@ -616,20 +632,29 @@ def _run_variant(
                 turns_jsonl_path=turns_path,
             )
         raw_files.append(file_sha256_entry(turns_path))
-        return run_data, fp, h16, h64, raw_files
+        return run_data, fp, backend_flags, h16, h64, raw_files
 
     assert_port_free("127.0.0.1", port, role="llama-server")
     cfg = load_local_config()
+    eff_lora = lora_path if lora_path is not None else cfg.get("lora_path")
     engine_key = load_engine_key_file(cfg["api_key_file"], repo_root=REPO_ROOT)
     cmd = profile.to_llama_server_args(
         model_path=cfg["model_path"],
         engine_exe=cfg["engine_exe"],
-        lora_path=cfg.get("lora_path"),
+        lora_path=eff_lora,
         api_key_file=cfg["api_key_file"],
         host="127.0.0.1",
         port=port,
     )
-    h16, h64 = canonical_config_hash({"backend_type": "llamacpp", "engine_args": cmd, "request_defaults": req_defaults, "backend_flags": {}})
+    lora_enabled = any(str(t) == "--lora" or str(t).startswith("--lora=") for t in cmd)
+    backend_flags = {
+        "allow_compaction": False,
+        "allow_nonstream_retry": False,
+        "context_limit_override": None,
+        "lora_enabled": lora_enabled,
+        "request_timeout_s": 600.0,
+    }
+    h16, h64 = canonical_config_hash({"backend_type": "llamacpp", "engine_args": cmd, "request_defaults": req_defaults, "backend_flags": backend_flags})
     log_file_path = log_dir / f"phase2_{variant_label}.log"
     log_file = log_file_path.open("w", encoding="utf-8")
     base_url = f"{_HTTP}://127.0.0.1:{port}"
@@ -646,6 +671,7 @@ def _run_variant(
         except Exception:
             props_snap = None
         fp = parse_engine_fingerprint_compat(cmd, props=props_snap, request_defaults=req_defaults)
+        fp["lora_enabled"] = lora_enabled
         with httpx.Client(timeout=600.0) as client:
             run_data = _run_session(
                 client,
@@ -664,7 +690,7 @@ def _run_variant(
     raw_files.append(file_sha256_entry(turns_path))
     if log_file_path.is_file():
         raw_files.append(file_sha256_entry(log_file_path))
-    return run_data, fp, h16, h64, raw_files
+    return run_data, fp, backend_flags, h16, h64, raw_files
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -679,6 +705,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-reasoning-preserve", action="store_true", default=False)
     ap.add_argument("--budget", type=int, default=None)
     ap.add_argument("--top-k", type=int, default=None)
+    ap.add_argument("--lora", default=None, help="Optional LoRA path override (defaults to local.json lora_path in live mode).")
     ap.add_argument("--force-t5", action="store_true", default=False)
     ap.add_argument("--fake-backend", action="store_true", default=False)
     ap.add_argument("--dry-run", action="store_true", default=False)
@@ -767,25 +794,31 @@ def main(argv: list[str] | None = None) -> int:
     raw_files: list[dict[str, Any]] = []
     fp_a: dict[str, Any] = {}
     fp_b: dict[str, Any] = {}
+    bf_a: dict[str, Any] = {}
+    bf_b: dict[str, Any] = {}
     h16_a = h64_a = h16_b = h64_b = ""
 
     for i in range(1, args.pairs + 1):
-        ra, fp_a, h16_a, h64_a, rf_a = _run_variant(
-            prof_a, steps=steps_a, sampling=samp_a, variant_label=f"{args.exp}_{name_a}_r{i}", log_dir=log_dir, fake_backend=args.fake_backend
+        ra, fp_a, bf_a, h16_a, h64_a, rf_a = _run_variant(
+            prof_a, steps=steps_a, sampling=samp_a, variant_label=f"{args.exp}_{name_a}_r{i}", log_dir=log_dir, fake_backend=args.fake_backend, lora_path=args.lora
         )
         runs_a.append(ra)
         raw_files.extend(rf_a)
 
-        rb, fp_b, h16_b, h64_b, rf_b = _run_variant(
-            prof_b, steps=steps_b, sampling=samp_b, variant_label=f"{args.exp}_{name_b}_r{i}", log_dir=log_dir, fake_backend=args.fake_backend
+        rb, fp_b, bf_b, h16_b, h64_b, rf_b = _run_variant(
+            prof_b, steps=steps_b, sampling=samp_b, variant_label=f"{args.exp}_{name_b}_r{i}", log_dir=log_dir, fake_backend=args.fake_backend, lora_path=args.lora
         )
         runs_b.append(rb)
         raw_files.extend(rf_b)
+
+    if bf_a.get("lora_enabled") != bf_b.get("lora_enabled"):
+        raise RuntimeError(f"Arm A/B disagree on lora_enabled: {bf_a.get('lora_enabled')} vs {bf_b.get('lora_enabled')}")
 
     sum_a = _summarize_arm(runs_a)
     sum_b = _summarize_arm(runs_b)
     winner_arm, winner_prof, winner_overrides, winner_reason = _decide_single_experiment_winner(args.exp, sum_a, sum_b, prof_a, prof_b)
     winner_h16, winner_h64 = (h16_a, h64_a) if winner_arm == "arm_a" else (h16_b, h64_b)
+    winner_bf = bf_a if winner_arm == "arm_a" else bf_b
 
     ended_at = utc_now_iso()
     wall_s = round(time.monotonic() - t0, 3)
@@ -811,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
             "session_turns": args.session_turns,
             "carried_from_experiment": carried_from_exp,
             "carried_from_config_hash": carried_from_hash,
+            "backend_flags": winner_bf,
             "winner_arm": winner_arm,
             "winner_reason": winner_reason,
             "winner_profile_overrides": winner_overrides,
@@ -821,6 +855,7 @@ def main(argv: list[str] | None = None) -> int:
                 "config_hash": h16_a,
                 "config_hash_full": h64_a,
                 "code_max_tokens": code_max_a,
+                "backend_flags": bf_a,
                 "fingerprint": fp_a,
                 "summary": sum_a,
                 "runs": runs_a,
@@ -830,6 +865,7 @@ def main(argv: list[str] | None = None) -> int:
                 "config_hash": h16_b,
                 "config_hash_full": h64_b,
                 "code_max_tokens": code_max_b,
+                "backend_flags": bf_b,
                 "fingerprint": fp_b,
                 "summary": sum_b,
                 "runs": runs_b,
