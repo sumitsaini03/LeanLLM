@@ -1457,11 +1457,12 @@ def _build_offload_snapshot(
     *,
     active_engine: str,
     engine_config: dict[str, Any],
+    engine_online: bool | None = None,
 ) -> dict[str, Any]:
     cfg = _sanitize_config(engine_config)
     return {
         "engine": active_engine,
-        "engine_online": eng.get("status") == "online",
+        "engine_online": (eng.get("status") == "online") if engine_online is None else bool(engine_online),
         "model": cfg.get("model"),
         "quant": cfg.get("quant"),
         "kv": cfg.get("kv"),
@@ -1715,7 +1716,9 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         hw = store.latest_hardware()
         hw_ts = hw.get("timestamp") or now_iso
         eng = eng_snapshot if eng_snapshot is not None else (getattr(store, "last_engine_metrics", None) or {})
-        eng_online = eng.get("status") == "online"
+        backend_info = _redact_dict(deps.get_backend_info() or {}, log_prompt_content=True, redact_paths=True)
+        engine_alive = backend_info.get("engine_alive")
+        eng_online = engine_alive if isinstance(engine_alive, bool) else (eng.get("status") == "online")
 
         scope = _select_scoped_turns(run_id=run_id)
         turns = scope["turns"]
@@ -2142,7 +2145,6 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         )
 
         # Contract Section 5.4 top-level fields from deps.get_backend_info() & deps.get_config_hash()
-        backend_info = _redact_dict(deps.get_backend_info() or {}, log_prompt_content=True, redact_paths=True)
         cfg_hash = deps.get_config_hash()
         if cfg_hash is None:
             cfg_hash = backend_info.get("config_hash")
@@ -2158,7 +2160,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
             "context_limit": ctx_limit,
             "context_limit_display": ctx_limit if ctx_limit is not None else "N/A",
             "context_limit_source": ctx_source,
-            "engine_alive": backend_info.get("engine_alive"),
+            "engine_alive": engine_alive,
             "count_method": backend_info.get("count_method") or "unknown",
             "slo_profile": profile_key,
             "slo_ttft_ms": slo_ttft,
@@ -2204,7 +2206,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                 "truncated_pct": summary["truncated_pct"],
             },
             "offload": _build_offload_snapshot(
-                hw, eng, active_engine=_get_active_engine(), engine_config=eng_cfg
+                hw, eng, active_engine=_get_active_engine(), engine_config=eng_cfg, engine_online=eng_online
             ),
             "ridge_point_flop_b": GPU_RIDGE_POINT_FLOP_B,
             "gpu_dense_fp16_tflops": GPU_DENSE_FP16_TC_TFLOPS,
@@ -2353,11 +2355,15 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
     @router.get("/api/offload", dependencies=[Depends(_dep_require_read_auth)])
     async def api_offload() -> dict[str, Any]:
         eng = await _safe_engine_metrics()
+        backend_info = _redact_dict(deps.get_backend_info() or {}, log_prompt_content=True, redact_paths=True)
+        engine_alive = backend_info.get("engine_alive")
+        eng_online = engine_alive if isinstance(engine_alive, bool) else (eng.get("status") == "online")
         return _build_offload_snapshot(
             store.latest_hardware(),
             eng,
             active_engine=_get_active_engine(),
             engine_config=_get_engine_config(),
+            engine_online=eng_online,
         )
 
     @router.get("/api/engine_config", dependencies=[Depends(_dep_require_read_auth)])

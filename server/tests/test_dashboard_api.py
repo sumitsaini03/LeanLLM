@@ -859,3 +859,46 @@ def test_gateway_default_automount_non_loopback(tmp_path: Path) -> None:
             assert ws.receive_json()["type"] == "pong"
 
 
+def test_w3_bug2_engine_online_follows_engine_alive(tmp_path: Path) -> None:
+    # Case 1: engine_alive=True while last_engine_metrics is offline/empty -> engine_online MUST be True
+    app_alive, _deps, _store = _make_mounted_app(
+        tmp_path / "alive",
+        backend_info={
+            "backend_type": "llamacpp",
+            "mode": "managed",
+            "context_limit": 32768,
+            "context_limit_source": "llamacpp_props",
+            "engine_alive": True,
+            "count_method": "llamacpp_apply_template_tokenize",
+        },
+        engine_metrics={"status": "offline", "engine": "llamacpp"},
+    )
+    with TestClient(app_alive) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["engine_alive"] is True
+        assert kpis["engine_online"] is True
+        assert kpis["offload"]["engine_online"] is True
+        assert client.get("/api/offload").json()["engine_online"] is True
+
+    # Case 2: engine_alive=False even if stale metrics say "online" -> engine_online MUST be False
+    app_dead, _deps2, _store2 = _make_mounted_app(
+        tmp_path / "dead",
+        backend_info={
+            "backend_type": "llamacpp",
+            "mode": "managed",
+            "context_limit": 32768,
+            "context_limit_source": "llamacpp_props",
+            "engine_alive": False,
+            "count_method": "llamacpp_apply_template_tokenize",
+        },
+        engine_metrics={"status": "online", "engine": "llamacpp", "decode_tps": 18.2},
+    )
+    with TestClient(app_dead) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["engine_alive"] is False
+        assert kpis["engine_online"] is False
+        assert kpis["offload"]["engine_online"] is False
+        assert client.get("/api/offload").json()["engine_online"] is False
+
+
+
