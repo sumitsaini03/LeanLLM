@@ -26,7 +26,13 @@ dev = ["pytest>=8.0.0"]
 [project.scripts]
 leanllm = "leanllm.cli:main"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["leanllm*", "server*", "scripts*"]
-exclude = ["benchmarks*", "docs*", "assets*", "configs*"]
+exclude = ["benchmarks*", "docs*", "assets*", "configs*", "*.tests", "*.tests.*"]
+
+[tool.setuptools.package-data]
+leanllm = ["web/*", "web/assets/fonts/*.woff2", "data/*.json"]

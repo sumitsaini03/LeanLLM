@@ -1,0 +1,5 @@
+include index.html
+include app.js
+include styles.css
+recursive-include assets/fonts *.woff2
+include configs/frozen_v010.json
