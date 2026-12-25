@@ -45,6 +45,8 @@ dist/
 build/
 *.egg-info/
 target/
+leanllm/web/
+leanllm/data/
 
 # IDE, local agent scratch, and backups
 .vscode/
