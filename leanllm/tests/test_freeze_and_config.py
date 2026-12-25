@@ -220,3 +220,59 @@ def test_status_exit_codes_and_na_value_helper():
     assert na_value("sensor missing") == {"value": "N/A", "reason": "sensor missing"}
     with pytest.raises(ValueError):
         na_value("")
+
+
+def test_frozen_manifest_preserves_lora_enabled_and_run_rejects_local_lora_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from leanllm.config import load_frozen_profile
+    from leanllm.freeze import build_frozen_manifest, save_frozen_manifest
+
+    monkeypatch.setenv("LEANLLM_HOME", str(tmp_path / "home"))
+    prof = EngineProfile(name="loq-6gb", description="lora test", cache_ram=0, reasoning_preserve=True)
+
+    # Partial backend_flags must preserve lora_enabled=True AND fill remaining defaults
+    m_lora = build_frozen_manifest(prof, [], commit_sha="abc1234", backend_flags={"lora_enabled": True})
+    m_no_lora = build_frozen_manifest(prof, [], commit_sha="abc1234", backend_flags={"lora_enabled": False})
+    assert m_lora["backend_flags"]["lora_enabled"] is True
+    assert m_lora["backend_flags"]["request_timeout_s"] == 600.0
+    assert m_lora["config_hash"] != m_no_lora["config_hash"]
+
+    p_lora = tmp_path / "frozen_lora.json"
+    p_no_lora = tmp_path / "frozen_nolora.json"
+    save_frozen_manifest(p_lora, m_lora)
+    save_frozen_manifest(p_no_lora, m_no_lora)
+
+    _, verified = load_frozen_profile(p_lora)
+    assert verified["backend_flags"]["lora_enabled"] is True
+    assert verified["config_hash"] == m_lora["config_hash"]
+
+    local_with_lora = tmp_path / "local_lora.json"
+    local_with_lora.write_text(json.dumps({"model_path": "m.gguf", "lora_path": "a.gguf"}), encoding="utf-8")
+    local_no_lora = tmp_path / "local_nolora.json"
+    local_no_lora.write_text(json.dumps({"model_path": "m.gguf"}), encoding="utf-8")
+
+    # Matching local lora_path + frozen lora_enabled=True -> PASS with identical hash
+    rc_ok = cli_mod.main(["run", "--frozen-config", str(p_lora), "--local-config", str(local_with_lora), "--dry-run"])
+    assert rc_ok == 0
+    out_ok = json.loads(capsys.readouterr().out)
+    assert out_ok["config_source"] == "frozen"
+    assert out_ok["config_hash"] == m_lora["config_hash"]
+
+    # Implicit local.json lora_path mismatch against frozen lora_enabled=False -> FAIL hard
+    with pytest.raises(SystemExit) as exc:
+        cli_mod.main(["run", "--frozen-config", str(p_no_lora), "--local-config", str(local_with_lora), "--dry-run"])
+    assert exc.value.code != 0
+
+    # Explicit CLI --lora override -> allowed, marked frozen+override, recomputed hash
+    rc_ov = cli_mod.main(
+        ["run", "--frozen-config", str(p_no_lora), "--local-config", str(local_no_lora), "--lora", "a.gguf", "--dry-run"]
+    )
+    assert rc_ov == 0
+    cap_ov = capsys.readouterr()
+    out_ov = json.loads(cap_ov.out)
+    assert out_ov["config_source"] == "frozen+override"
+    assert "lora_enabled" in out_ov["overridden_fields"]
+    assert out_ov["config_hash"] == m_lora["config_hash"]
+    assert "lora_enabled" in cap_ov.err
+

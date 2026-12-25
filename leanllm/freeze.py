@@ -244,7 +244,9 @@ def build_frozen_manifest(
 ) -> dict[str, Any]:
     prof_dict = profile.fingerprint()
     req_defaults = dict(request_defaults) if request_defaults is not None else default_request_defaults(profile)
-    be_flags = dict(backend_flags) if backend_flags is not None else default_backend_flags()
+    be_flags = default_backend_flags()
+    if backend_flags is not None:
+        be_flags.update(backend_flags)
     canonical = build_canonical_config_payload(
         backend_type="llamacpp",
         engine_args=profile.to_llama_server_args(model_path="model.gguf"),
