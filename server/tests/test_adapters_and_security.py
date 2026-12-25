@@ -110,7 +110,8 @@ def test_security_ollama_passthrough_adds_no_credential_and_is_loopback_only():
 
     r = tc.post("/api/chat", json={"model": "qwen4:35b", "messages": [{"role": "user", "content": "ping"}]})
     assert r.status_code == 200
-    assert fake.state.seen_auth_headers == [None]
+    assert len(fake.state.seen_auth_headers) >= 1
+    assert all(h is None for h in fake.state.seen_auth_headers)
 
     # Non-loopback client check helper rejects remote IPs
     assert sec.is_loopback_client("127.0.0.1") is True
@@ -241,13 +242,13 @@ def test_reliability_context_guard_ollama_4k_and_invalid_tool_json():
     g_compact = evaluate_context_guard(33000, 32768, allow_compaction=True)
     assert g_compact.ok is True and g_compact.action == "compact"
 
-    # Gateway enforces context guard -> clear 400 error instead of silent trim
+    # Gateway enforces context guard on real message size -> clear 400 error instead of silent trim
     fake = build_fake_llamacpp_app()
     _, tc = _make_gateway("llamacpp", fake, gateway_token="gw-secret", context_limit_override=32768)
     r_ctx = tc.post(
         "/v1/chat/completions",
         headers={"Authorization": "Bearer gw-secret"},
-        json={"model": "m", "messages": [{"role": "user", "content": "huge"}], "x_prompt_tokens": 34000},
+        json={"model": "m", "messages": [{"role": "user", "content": "x" * (34000 * 4)}]},
     )
     assert r_ctx.status_code == 400
     assert r_ctx.json()["error"]["code"] == "context_limit_exceeded"
