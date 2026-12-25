@@ -113,15 +113,25 @@ def test_phase2_freeze_decisions_and_stale_gate_invalidation():
 def test_turnkey_gate_g2_ollama_and_g6_overflow_runners():
     # G2 Ollama (fake): detects 4K context and passes /api/tags, /api/chat, /v1/chat/completions
     g2 = run_g2_ollama(ollama_url=_LOCAL_OLLAMA, fake=True)
+    assert g2["schema_version"] == "gate-evidence-v1"
+    assert g2["gate"] == "G2"
     assert g2["status"] == "PASS"
-    assert g2["ollama_context_check"]["is_default_4k"] is True
-    assert "OLLAMA_CONTEXT_LENGTH" in g2["ollama_context_check"]["remediation"]
+    assert g2["metrics"]["ollama_context_check"]["is_default_4k"] is True
+    assert "OLLAMA_CONTEXT_LENGTH" in g2["metrics"]["ollama_context_check"]["remediation"]
 
-    # G6 >32K overflow (fake): rejects with 400 by default AND compacts+logs+200 when opt-in
-    g6 = run_g6_overflow(engine_url=_LOCAL_ENGINE, fake=True, config_hash="deadbeef12345678")
+    # G6 >32K overflow (fake): real >32K prompt rejected 400 before engine, opt-in compaction 200 preserving pin, guard-off negative control FAIL
+    g6 = run_g6_overflow(engine_url=_LOCAL_ENGINE, fake=True)
+    assert g6["schema_version"] == "gate-evidence-v1"
+    assert g6["gate"] == "G6"
     assert g6["status"] == "PASS"
-    assert g6["checks"]["clear_error_without_compaction"] is True
-    assert g6["checks"]["opt_in_compaction_logged_and_200"] is True
+    assert g6["checks"]["prompt_strictly_over_context_limit"] is True
+    assert g6["checks"]["default_reject_400_before_engine"] is True
+    assert g6["checks"]["opt_in_compaction_200_pinned_preserved"] is True
+    assert g6["checks"]["negative_control_guard_off_fails"] is True
+    assert g6["metrics"]["default_mode"]["reached_engine"] is False
+    assert g6["metrics"]["compaction_mode"]["pinned_fact_preserved"] is True
+    assert g6["negative_control"]["observed_status"] == "FAIL"
+    assert g6["negative_control"]["passed"] is True
 
 
 def test_gate_g5_d2_evaluator_incomplete_fail_and_pass():
@@ -129,21 +139,49 @@ def test_gate_g5_d2_evaluator_incomplete_fail_and_pass():
     inc = evaluate_g5_d2_run({"status": "running", "turns": [{"ttft_ms": 2000.0} for _ in range(22)]})
     assert inc["status"] == "INCOMPLETE"
 
-    # Full 60 turns, all fast, 100% tool, 4/4 coding -> PASS
-    good_turns = [{"ttft_ms": 3000.0, "finish_reason": "stop"} for _ in range(50)]
-    good_turns += [{"ttft_ms": 4000.0, "finish_reason": "tool_calls", "tool_parsed": True} for _ in range(6)]
-    good_turns += [{"ttft_ms": 5000.0, "finish_reason": "stop", "code_passed": True} for _ in range(4)]
-    passed = evaluate_g5_d2_run({"status": "finished", "turns": good_turns}, direct_code_passed=4)
+    # Full 60 turns reaching >=26K prompt & >=5K output tokens, 100% tool, 4/4 coding
+    good_turns = [
+        {"ttft_ms": 3000.0, "finish_reason": "stop", "prompt_tokens": 26500 if i == 49 else 4000 + i * 400, "completion_tokens": 100}
+        for i in range(50)
+    ]
+    good_turns += [
+        {"ttft_ms": 4000.0, "finish_reason": "tool_calls", "tool_parsed": True, "prompt_tokens": 25000 + i * 200, "completion_tokens": 100}
+        for i in range(6)
+    ]
+    good_turns += [
+        {"ttft_ms": 5000.0, "finish_reason": "stop", "code_passed": True, "prompt_tokens": 26100 + i * 150, "completion_tokens": 100}
+        for i in range(4)
+    ]
+
+    # Missing direct-engine baseline -> INCOMPLETE, never PASS
+    no_base = evaluate_g5_d2_run({"status": "finished", "turns": good_turns})
+    assert no_base["status"] == "INCOMPLETE"
+    assert no_base["checks"]["direct_baseline_present"] is False
+
+    # With matching 4/4 direct-engine baseline -> PASS
+    passed = evaluate_g5_d2_run(
+        {"status": "finished", "turns": good_turns},
+        direct_code_passed=4,
+        direct_code_total=4,
+    )
+    assert passed["schema_version"] == "gate-evidence-v1"
+    assert passed["gate"] == "G5"
     assert passed["status"] == "PASS"
-    assert passed["code_passed"] == 4
+    assert passed["metrics"]["code_passed"] == 4
+    assert passed["metrics"]["final_prompt_tokens"] >= 26000
+    assert passed["metrics"]["total_output_tokens"] == 6000
+    assert passed["negative_control"]["observed_status"] == "INCOMPLETE"
+    assert passed["negative_control"]["passed"] is True
 
     # Coding regression (2/4 vs direct 4/4) -> FAIL
     reg = evaluate_g5_d2_run(
         {
             "status": "finished",
-            "turns": good_turns[:-2] + [{"ttft_ms": 5000.0, "finish_reason": "stop", "code_passed": False} for _ in range(2)],
+            "turns": good_turns[:-2]
+            + [{"ttft_ms": 5000.0, "finish_reason": "stop", "code_passed": False, "prompt_tokens": 26600, "completion_tokens": 100} for _ in range(2)],
         },
         direct_code_passed=4,
+        direct_code_total=4,
     )
     assert reg["status"] == "FAIL"
     assert reg["checks"]["coding_no_worse_than_direct"] is False
