@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
+import logging
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -46,6 +47,7 @@ from server.security import GatewaySecurityConfig, redact_turn_for_log, sanitize
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+_LOGGER = logging.getLogger("leanllm.gateway")
 _SAFE_PASSTHROUGH_HEADERS = (
     "content-type",
     "retry-after",
@@ -446,6 +448,7 @@ def create_gateway_app(
         "reason": None if (context_limit_override and context_limit_override > 0) else "Context limit not yet discovered",
     }
 
+    owns_store = False
     store = telemetry_store
     router_factory = dashboard_router_factory
     deps_cls: Any = _FallbackDashboardDeps
@@ -461,6 +464,7 @@ def create_gateway_app(
                 )
                 if callable(default_store_cls):
                     store = default_store_cls()
+                    owns_store = True
         except ImportError:
             router_factory = None
     elif store is not None:
@@ -672,8 +676,6 @@ def create_gateway_app(
                                     break
                         if chosen is None and not target_model and models:
                             chosen = models[0] if isinstance(models[0], dict) else None
-                        if chosen is None and target_model and len(models) == 1 and isinstance(models[0], dict):
-                            chosen = models[0]
                         if isinstance(chosen, dict):
                             cl = chosen.get("context_length")
                             if isinstance(cl, int) and not isinstance(cl, bool) and cl > 0:
@@ -800,16 +802,22 @@ def create_gateway_app(
         last_count_method["value"] = "estimated_bytes_div_4"
         return estimate_messages_tokens(messages, tools, prompt=prompt), "estimated_bytes_div_4", True
 
+    async def _safe_close_upstream(stream_resp: httpx.Response) -> None:
+        try:
+            await asyncio.shield(stream_resp.aclose())
+        except (asyncio.CancelledError, Exception):
+            pass
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
-        if store is not None:
+        if owns_store and store is not None:
             fn = getattr(store, "start_sampler", None)
             if callable(fn):
                 fn()
         try:
             yield
         finally:
-            if store is not None:
+            if owns_store and store is not None:
                 stop_fn = getattr(store, "stop_sampler", None)
                 if callable(stop_fn):
                     stop_fn()
@@ -1190,6 +1198,7 @@ def create_gateway_app(
             model=model_name, use_engine_auth=True
         )
         compaction_applied = False
+        context_warning: str | None = None
         forward_body = raw_body
         prompt_tok_count: int | None = None
         count_method = last_count_method["value"]
@@ -1232,6 +1241,18 @@ def create_gateway_app(
                 return JSONResponse(
                     {"error": {"code": "context_limit_exceeded", "message": guard.error, "guard": guard.to_dict()}},
                     status_code=400,
+                )
+            if guard.action == "warn" and guard.warning:
+                context_warning = guard.warning
+                _LOGGER.warning("context guard warning (%s): %s", model_name or "unknown", guard.warning)
+                _publish_event(
+                    {
+                        "type": "context_warning",
+                        "turn_id": turn_id,
+                        "run_id": run_id,
+                        "warning": guard.warning,
+                        "utilization_pct": guard.utilization_pct,
+                    }
                 )
             if guard.action == "compact":
                 orig_tokens = prompt_tok_count
@@ -1418,6 +1439,7 @@ def create_gateway_app(
                     "content_chars": len(reply_text) if isinstance(reply_text, str) else 0,
                     "reasoning_chars": len(reasoning_text) if isinstance(reasoning_text, str) else 0,
                     "compaction_applied": compaction_applied,
+                    "context_warning": context_warning,
                     "context_limit": ctx_limit,
                     "context_limit_source": ctx_source,
                     "messages": messages,
@@ -1441,10 +1463,13 @@ def create_gateway_app(
                     "tool_calls": rec["tool_calls_total"],
                 }
             )
+            ns_headers = _filter_passthrough_headers(resp.headers, default_media_type="application/json")
+            if context_warning:
+                ns_headers["x-leanllm-context-warning"] = context_warning
             return Response(
                 content=resp.content,
                 status_code=resp.status_code,
-                headers=_filter_passthrough_headers(resp.headers, default_media_type="application/json"),
+                headers=ns_headers,
             )
 
         # Streaming path: open upstream BEFORE returning StreamingResponse (D4)
@@ -1510,6 +1535,8 @@ def create_gateway_app(
         stream_headers = _filter_passthrough_headers(upstream.headers, default_media_type="text/event-stream")
         stream_headers["cache-control"] = "no-cache"
         stream_headers["x-accel-buffering"] = "no"
+        if context_warning:
+            stream_headers["x-leanllm-context-warning"] = context_warning
 
         async def _stream_proxy():
             parser = _SSEStreamParser(t0)
@@ -1533,10 +1560,7 @@ def create_gateway_app(
                 error_detail = _safe_err(exc)
             finally:
                 t_end = time.perf_counter()
-                try:
-                    await upstream.aclose()
-                except Exception:
-                    pass
+                await _safe_close_upstream(upstream)
                 parser.finish(t_end)
                 total_ms = round((t_end - t0) * 1000.0, 3)
                 ttft_ms = round((parser.first_token_ts - t0) * 1000.0, 3) if parser.first_token_ts is not None else None
@@ -1589,6 +1613,7 @@ def create_gateway_app(
                         "content_chars": len("".join(parser.content_parts)),
                         "reasoning_chars": len("".join(parser.reasoning_parts)),
                         "compaction_applied": compaction_applied,
+                        "context_warning": context_warning,
                         "context_limit": ctx_limit,
                         "context_limit_source": ctx_source,
                         "messages": messages,
@@ -1666,6 +1691,7 @@ def create_gateway_app(
         t0 = time.perf_counter()
 
         # Context guard when Ollama reports a real context length (never assumes 4096)
+        ollama_ctx_warning: str | None = None
         ctx_limit, ctx_source, _known, _rsn, _ = await _discover_context_limit(model=model_name, use_engine_auth=False)
         if ctx_limit is not None and ctx_limit > 0:
             msgs = payload.get("messages") if isinstance(payload.get("messages"), list) else None
@@ -1682,6 +1708,18 @@ def create_gateway_app(
                 count_method=c_method,
                 estimated=c_est,
             )
+            if guard.action == "warn" and guard.warning:
+                ollama_ctx_warning = guard.warning
+                _LOGGER.warning("context guard warning (%s): %s", model_name or "unknown", guard.warning)
+                _publish_event(
+                    {
+                        "type": "context_warning",
+                        "turn_id": turn_id,
+                        "run_id": run_id,
+                        "warning": guard.warning,
+                        "utilization_pct": guard.utilization_pct,
+                    }
+                )
             if not guard.ok:
                 _record_turn(
                     {
@@ -1709,6 +1747,7 @@ def create_gateway_app(
                 r = await client.post(route, content=raw_body, headers=headers)
             except Exception as exc:
                 total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                err_code = "upstream_timeout" if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)) else "upstream_unreachable"
                 _record_turn(
                     {
                         "turn_id": turn_id,
@@ -1717,6 +1756,7 @@ def create_gateway_app(
                         "stream": False,
                         "turn_status": "error",
                         "status_code": 502,
+                        "error_code": err_code,
                         "error_detail": _safe_err(exc),
                         "total_ms": total_ms,
                     },
@@ -1740,16 +1780,21 @@ def create_gateway_app(
                     "turn_status": "ok" if r.status_code == 200 else "error",
                     "status_code": r.status_code,
                     "retry_after": r.headers.get("retry-after"),
+                    "error_code": None if r.status_code == 200 else "upstream_http_error",
+                    "context_warning": ollama_ctx_warning,
                     "ttft_ms": total_ms if r.status_code == 200 else None,
                     "total_ms": total_ms,
                     "metrics": metrics,
                 },
                 run_id=run_id,
             )
+            ol_ns_headers = _filter_passthrough_headers(r.headers, default_media_type="application/json")
+            if ollama_ctx_warning:
+                ol_ns_headers["x-leanllm-context-warning"] = ollama_ctx_warning
             return Response(
                 content=r.content,
                 status_code=r.status_code,
-                headers=_filter_passthrough_headers(r.headers, default_media_type="application/json"),
+                headers=ol_ns_headers,
             )
 
         # Open upstream BEFORE returning NDJSON StreamingResponse (D4, D5)
@@ -1758,6 +1803,7 @@ def create_gateway_app(
             upstream = await client.send(req_up, stream=True)
         except Exception as exc:
             total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            err_code = "upstream_timeout" if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)) else "upstream_unreachable"
             _record_turn(
                 {
                     "turn_id": turn_id,
@@ -1766,6 +1812,7 @@ def create_gateway_app(
                     "stream": True,
                     "turn_status": "error",
                     "status_code": 502,
+                    "error_code": err_code,
                     "error_detail": _safe_err(exc),
                     "total_ms": total_ms,
                 },
@@ -1800,6 +1847,8 @@ def create_gateway_app(
         nd_headers = _filter_passthrough_headers(upstream.headers, default_media_type="application/x-ndjson")
         nd_headers["cache-control"] = "no-cache"
         nd_headers["x-accel-buffering"] = "no"
+        if ollama_ctx_warning:
+            nd_headers["x-leanllm-context-warning"] = ollama_ctx_warning
 
         async def _ndjson_proxy():
             parser = _NDJSONStreamParser(route)
@@ -1823,10 +1872,7 @@ def create_gateway_app(
                 error_detail = _safe_err(exc)
             finally:
                 t_end = time.perf_counter()
-                try:
-                    await upstream.aclose()
-                except Exception:
-                    pass
+                await _safe_close_upstream(upstream)
                 parser.finish(t_end)
                 total_ms = round((t_end - t0) * 1000.0, 3)
                 ttft_ms = round((parser.first_token_ts - t0) * 1000.0, 3) if parser.first_token_ts is not None else None

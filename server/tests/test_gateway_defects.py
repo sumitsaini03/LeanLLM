@@ -879,7 +879,9 @@ def test_dashboard_router_mount_stub_and_non_loopback_auth():
     )
 
     with TestClient(app) as tc:
-        assert store.started is True
+        # Caller-supplied store lifecycle is owned by caller, not started/stopped by gateway
+        assert store.started is False
+        assert store.stopped is False
         # Non-loopback bind requires gateway token on EVERY route
         for path in ("/", "/health", "/api/metrics/live", "/api/adapter", "/api/kpis", "/v1/models", "/props"):
             assert tc.get(path).status_code == 401, f"{path} must require token on non-loopback bind"
@@ -895,4 +897,106 @@ def test_dashboard_router_mount_stub_and_non_loopback_auth():
         assert r_chat.status_code == 200
         assert "MY_PRIVATE_TEXT_777" not in str(recorded_events)
         assert any(e["kind"] == "turn" and e["run_id"] == "run-stub-1" for e in recorded_events)
-    assert store.stopped is True
+    assert store.stopped is False
+
+
+def test_polish_items_ps_mismatch_warn_header_ollama_err_code_and_double_cancel():
+    # (1) /api/ps single-entry mismatch must NOT borrow another model's context_length
+    up_ps = _build_ndjson_ollama_app(
+        ps_models=[{"name": "other-model:7b", "context_length": 16384}],
+        show_payload={"modelfile": "FROM target:7b", "parameters": "temperature 0.3"},
+    )
+    app_ps = create_gateway_app(create_adapter("ollama", _LOCAL_URL), GatewaySecurityConfig(gateway_token=_GW_TOK), http_client=_client_for(up_ps))
+    tc_ps = TestClient(app_ps)
+    r_ol = tc_ps.post("/api/chat", json={"model": "target:7b", "stream": False, "messages": [{"role": "user", "content": "hi"}]})
+    assert r_ol.status_code == 200
+    assert app_ps.state.turn_log[-1]["context_limit"] is None if "context_limit" in app_ps.state.turn_log[-1] else True
+    assert tc_ps.get("/health").json()["context_limit"] is None
+
+    # (2) guard.action == "warn" emits X-LeanLLM-Context-Warning header & turn_log warning
+    up_warn = _build_counting_llamacpp_app(n_ctx=100)
+    app_warn = create_gateway_app(create_adapter("llamacpp", _LOCAL_URL, mode="managed"), GatewaySecurityConfig(gateway_token=_GW_TOK), http_client=_client_for(up_warn))
+    tc_warn = TestClient(app_warn)
+    warn_text = " ".join(f"w{i}" for i in range(85))
+    r_warn = tc_warn.post("/v1/chat/completions", headers=_AUTH, json={"model": "m", "messages": [{"role": "user", "content": warn_text}]})
+    assert r_warn.status_code == 200
+    assert "x-leanllm-context-warning" in {k.lower() for k in r_warn.headers}
+    assert app_warn.state.turn_log[-1]["context_warning"] is not None
+
+    # (3) Ollama native unreachable / timeout turn logs populate error_code
+    async def _raise_conn(_req: httpx.Request):
+        raise httpx.ConnectError("down")
+
+    async def _raise_to(_req: httpx.Request):
+        raise httpx.ReadTimeout("slow")
+
+    for handler, want_code in [(_raise_conn, "upstream_unreachable"), (_raise_to, "upstream_timeout")]:
+        app_err = create_gateway_app(
+            create_adapter("ollama", _LOCAL_URL),
+            GatewaySecurityConfig(gateway_token=_GW_TOK),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=_LOCAL_URL),
+        )
+        tc_err = TestClient(app_err)
+        re_ns = tc_err.post("/api/chat", json={"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]})
+        assert re_ns.status_code == 502
+        assert app_err.state.turn_log[-1]["error_code"] == want_code
+        re_st = tc_err.post("/api/generate", json={"model": "m", "prompt": "hi"})
+        assert re_st.status_code == 502
+        assert app_err.state.turn_log[-1]["error_code"] == want_code
+
+    # (5) Stream finally shields upstream.aclose() against a second CancelledError
+    class _CancelOnCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+            raise asyncio.CancelledError()
+
+        async def aclose(self):
+            raise asyncio.CancelledError("second cancel during close")
+
+    async def _cancel_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_CancelOnCloseStream())
+
+    app_cc = create_gateway_app(
+        create_adapter("openai", _LOCAL_URL),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_cancel_handler), base_url=_LOCAL_URL),
+    )
+
+    async def _run_cc():
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "raw_path": b"/v1/chat/completions",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"127.0.0.1:8787"),
+                (b"authorization", f"Bearer {_GW_TOK}".encode()),
+                (b"content-type", b"application/json"),
+            ],
+            "client": ("127.0.0.1", 54321),
+            "server": ("127.0.0.1", 8787),
+            "scheme": "http",
+        }
+        payload = json.dumps({"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode()
+        sent = False
+
+        async def _recv():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def _send(_msg):
+            pass
+
+        try:
+            await app_cc(scope, _recv, _send)
+        except BaseException:
+            pass
+
+    asyncio.run(_run_cc())
+    assert len(app_cc.state.turn_log) == 1
+    assert app_cc.state.turn_log[0]["turn_status"] == "cancelled"
+
