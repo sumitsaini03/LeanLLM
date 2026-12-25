@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Freeze LeanLLM v0.1.0 configuration from Phase 2 A/B experiment JSONs.
 
-Reads D:\\leanllm-logs\\phase2_{t1_cram,t2_preserve,t3_budget,t4_sampling}.json
-(whichever exist), computes deterministic winners, and writes configs/frozen_v010.json
-with a canonical SHA-256 config_hash.
+Fails hard (exit 1, writes NO output file) if ANY of the 4 required files:
+  - phase2_t1_cram.json
+  - phase2_t2_preserve.json
+  - phase2_t3_budget.json
+  - phase2_t4_sampling.json
+is missing, invalid JSON, has < 3 pairs, or contains null / "N/A" summary values.
+Records each experiment file's code-computed SHA-256 and pairs count.
 """
 
 from __future__ import annotations
@@ -11,46 +15,41 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from leanllm.freeze import build_frozen_manifest, decide_phase2_winners, save_frozen_manifest
-
-LOG_DIR = Path(os.environ.get("LEANLLM_LOG_DIR", r"D:\leanllm-logs"))
-
-
-def _load_opt(path: Path) -> dict[str, Any] | None:
-    if path.is_file():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return None
+from leanllm.freeze import save_frozen_manifest
+from scripts.evidence_schema import (
+    build_frozen_manifest_compat,
+    decide_phase2_winners_compat,
+    git_short_sha,
+    load_required_experiments_compat,
+)
 
 
-def _git_short_sha() -> str:
-    try:
-        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=str(REPO_ROOT), text=True).strip()
-    except Exception:
-        return "unknown"
-
-
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Freeze LeanLLM v0.1.0 config from Phase 2 results.")
-    ap.add_argument("--log-dir", default=str(LOG_DIR))
+    ap.add_argument("--log-dir", default=os.environ.get("LEANLLM_LOG_DIR", r"D:\leanllm-logs"))
     ap.add_argument("--out", default=str(REPO_ROOT / "configs" / "frozen_v010.json"))
-    args = ap.parse_args()
+    ap.add_argument("--min-pairs", type=int, default=3)
+    args = ap.parse_args(argv)
 
-    ld = Path(args.log_dir)
-    profile, decisions = decide_phase2_winners(
-        t1_cram=_load_opt(ld / "phase2_t1_cram.json"),
-        t2_preserve=_load_opt(ld / "phase2_t2_preserve.json"),
-        t3_budget=_load_opt(ld / "phase2_t3_budget.json"),
-        t4_sampling=_load_opt(ld / "phase2_t4_sampling.json"),
-    )
-    manifest = build_frozen_manifest(profile, decisions, commit_sha=_git_short_sha())
+    try:
+        exps, exp_meta = load_required_experiments_compat(args.log_dir, min_pairs=args.min_pairs)
+        profile, decisions = decide_phase2_winners_compat(exps)
+        manifest = build_frozen_manifest_compat(
+            profile,
+            decisions,
+            commit_sha=git_short_sha(REPO_ROOT),
+            experiments=exp_meta,
+        )
+    except Exception as exc:
+        print(f"ERROR: freeze_config failed: {exc}", file=sys.stderr)
+        return 1
+
     save_frozen_manifest(args.out, manifest)
     print(json.dumps(manifest, indent=2))
     return 0
