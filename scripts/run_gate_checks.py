@@ -53,67 +53,68 @@ def run_g2_ollama(*, ollama_url: str, fake: bool = False, command: list[str] | N
     adapter = create_adapter("ollama", ollama_url, mode="attach")
     sec = GatewaySecurityConfig(bind_host="127.0.0.1", port=8787, gateway_token=gw_token)
 
+    client: httpx.AsyncClient | None
     if fake:
         from server.tests.fake_backends import build_fake_ollama_app
 
         fake_app = build_fake_ollama_app(num_ctx=4096)
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=fake_app), base_url=ollama_url)
     else:
-        client = httpx.AsyncClient(base_url=ollama_url, timeout=30.0)
+        client = None
 
     app = create_gateway_app(adapter, sec, http_client=client)
-    tc = TestClient(app)
     cmd = command or ["python", "scripts/run_gate_checks.py", "--gate", "g2_ollama", "--url", ollama_url]
 
-    try:
-        r_health = tc.get("/health")
-    except Exception as exc:
-        return build_gate_evidence(
-            gate="G2",
-            subgate="ollama_attach",
-            status="UNTESTED",
-            command=cmd,
-            started_at=started_at,
-            ended_at=utc_now_iso(),
-            metrics={"ollama_url": ollama_url, "error_type": type(exc).__name__},
-            checks={"ollama_reachable": False},
-            reason="Ollama daemon not reachable; start 'ollama serve' to run live G2 Ollama check.",
+    with TestClient(app) as tc:
+        try:
+            r_health = tc.get("/health")
+        except Exception as exc:
+            return build_gate_evidence(
+                gate="G2",
+                subgate="ollama_attach",
+                status="UNTESTED",
+                command=cmd,
+                started_at=started_at,
+                ended_at=utc_now_iso(),
+                metrics={"ollama_url": ollama_url, "error_type": type(exc).__name__},
+                checks={"ollama_reachable": False},
+                reason="Ollama daemon not reachable; start 'ollama serve' to run live G2 Ollama check.",
+            )
+
+        if r_health.status_code != 200 or not r_health.json().get("ok"):
+            return build_gate_evidence(
+                gate="G2",
+                subgate="ollama_attach",
+                status="UNTESTED",
+                command=cmd,
+                started_at=started_at,
+                ended_at=utc_now_iso(),
+                metrics={"ollama_url": ollama_url, "health_status": r_health.status_code},
+                checks={"ollama_reachable": False},
+                reason="Ollama daemon not reachable; start 'ollama serve' to run live G2 Ollama check.",
+            )
+
+        health_json = r_health.json()
+        ch = health_json.get("config_hash") or na_value("config_hash not exposed on /health")
+        ch_full = health_json.get("config_hash_full") or na_value("config_hash_full not exposed on /health")
+
+        r_tags = tc.get("/api/tags")
+        r_adapter = tc.get("/api/adapter")
+        models = (r_tags.json().get("models") or []) if r_tags.status_code == 200 else []
+        model_name = models[0].get("name") if models else "qwen4:35b"
+
+        r_unauth = tc.post("/v1/chat/completions", json={"model": model_name, "messages": [{"role": "user", "content": "hi"}]})
+        r_v1 = tc.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {gw_token}"},
+            json={"model": model_name, "messages": [{"role": "user", "content": "Reply OK"}], "max_tokens": 32},
+        )
+        r_native = tc.post(
+            "/api/chat",
+            json={"model": model_name, "messages": [{"role": "user", "content": "Reply OK"}], "stream": False},
         )
 
-    if r_health.status_code != 200 or not r_health.json().get("ok"):
-        return build_gate_evidence(
-            gate="G2",
-            subgate="ollama_attach",
-            status="UNTESTED",
-            command=cmd,
-            started_at=started_at,
-            ended_at=utc_now_iso(),
-            metrics={"ollama_url": ollama_url, "health_status": r_health.status_code},
-            checks={"ollama_reachable": False},
-            reason="Ollama daemon not reachable; start 'ollama serve' to run live G2 Ollama check.",
-        )
-
-    health_json = r_health.json()
-    ch = health_json.get("config_hash") or na_value("config_hash not exposed on /health")
-    ch_full = health_json.get("config_hash_full") or na_value("config_hash_full not exposed on /health")
-
-    r_tags = tc.get("/api/tags")
-    r_adapter = tc.get("/api/adapter")
-    models = (r_tags.json().get("models") or []) if r_tags.status_code == 200 else []
-    model_name = models[0].get("name") if models else "qwen4:35b"
-
-    r_unauth = tc.post("/v1/chat/completions", json={"model": model_name, "messages": [{"role": "user", "content": "hi"}]})
-    r_v1 = tc.post(
-        "/v1/chat/completions",
-        headers={"Authorization": f"Bearer {gw_token}"},
-        json={"model": model_name, "messages": [{"role": "user", "content": "Reply OK"}], "max_tokens": 32},
-    )
-    r_native = tc.post(
-        "/api/chat",
-        json={"model": model_name, "messages": [{"role": "user", "content": "Reply OK"}], "stream": False},
-    )
-
-    ollama_ctx = r_adapter.json().get("ollama_context_check")
+        ollama_ctx = r_adapter.json().get("ollama_context_check")
     checks = {
         "tags_200": r_tags.status_code == 200,
         "v1_no_token_401": r_unauth.status_code == 401,
@@ -265,10 +266,13 @@ def run_g6_overflow(
             from server.tests.fake_backends import build_fake_llamacpp_app
 
             eng_app = build_fake_llamacpp_app(n_ctx=context_limit)
-            client = httpx.AsyncClient(transport=httpx.ASGITransport(app=eng_app), base_url=engine_url)
+            client: httpx.AsyncClient | None = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=eng_app),
+                base_url=engine_url,
+            )
             seen = eng_app.state.seen_requests
         else:
-            client = httpx.AsyncClient(base_url=engine_url, timeout=120.0)
+            client = None
             seen = None
         gw = create_gateway_app(
             adapter,
@@ -284,14 +288,24 @@ def run_g6_overflow(
     if compact_app is None:
         compact_app, engine_seen_requests_compact = _build_pair(True, context_limit)
 
-    tc_rej = TestClient(reject_app)
-    tc_cmp = TestClient(compact_app)
-
-    # Probe live reachability (don't crash with uncaught ConnectError)
-    if not fake:
-        try:
-            rh = tc_rej.get("/health")
-            if rh.status_code != 200:
+    with TestClient(reject_app) as tc_rej:
+        # Probe live reachability (don't crash with uncaught ConnectError)
+        if not fake:
+            try:
+                rh = tc_rej.get("/health")
+                if rh.status_code != 200:
+                    return build_gate_evidence(
+                        gate="G6",
+                        subgate="overflow_32k",
+                        status="UNTESTED",
+                        command=cmd,
+                        started_at=started_at,
+                        ended_at=utc_now_iso(),
+                        metrics={"engine_url": engine_url, "health_status": rh.status_code},
+                        checks={"engine_reachable": False},
+                        reason=f"Target engine at {engine_url} is not healthy (HTTP {rh.status_code}); start engine for live G6.",
+                    )
+            except Exception as exc:
                 return build_gate_evidence(
                     gate="G6",
                     subgate="overflow_32k",
@@ -299,45 +313,36 @@ def run_g6_overflow(
                     command=cmd,
                     started_at=started_at,
                     ended_at=utc_now_iso(),
-                    metrics={"engine_url": engine_url, "health_status": rh.status_code},
+                    metrics={"engine_url": engine_url, "error_type": type(exc).__name__},
                     checks={"engine_reachable": False},
-                    reason=f"Target engine at {engine_url} is not healthy (HTTP {rh.status_code}); start engine for live G6.",
+                    reason=f"Target engine at {engine_url} unreachable ({type(exc).__name__}); start engine for live G6.",
                 )
-        except Exception as exc:
-            return build_gate_evidence(
-                gate="G6",
-                subgate="overflow_32k",
-                status="UNTESTED",
-                command=cmd,
-                started_at=started_at,
-                ended_at=utc_now_iso(),
-                metrics={"engine_url": engine_url, "error_type": type(exc).__name__},
-                checks={"engine_reachable": False},
-                reason=f"Target engine at {engine_url} unreachable ({type(exc).__name__}); start engine for live G6.",
-            )
 
-    rej_health = tc_rej.get("/health").json() if tc_rej.get("/health").status_code == 200 else {}
-    ch = rej_health.get("config_hash") or na_value("config_hash not exposed on /health")
-    ch_full = rej_health.get("config_hash_full") or na_value("config_hash_full not exposed on /health")
+        rej_health_resp = tc_rej.get("/health")
+        rej_health = rej_health_resp.json() if rej_health_resp.status_code == 200 else {}
+        ch = rej_health.get("config_hash") or na_value("config_hash not exposed on /health")
+        ch_full = rej_health.get("config_hash_full") or na_value("config_hash_full not exposed on /health")
 
-    default_res = _eval_default_overflow_check(
-        tc_rej,
-        headers=auth_hdrs,
-        model=model,
-        messages=big_msgs,
-        approx_tokens=approx_tokens,
-        seen_engine_requests=engine_seen_requests_reject,
-    )
-    compact_res = _eval_compaction_overflow_check(
-        tc_cmp,
-        headers=auth_hdrs,
-        model=model,
-        messages=big_msgs,
-        pinned_fact=pinned_fact,
-        approx_tokens=approx_tokens,
-        compaction_log=getattr(compact_app.state, "compaction_log", None),
-        seen_engine_requests=engine_seen_requests_compact,
-    )
+        default_res = _eval_default_overflow_check(
+            tc_rej,
+            headers=auth_hdrs,
+            model=model,
+            messages=big_msgs,
+            approx_tokens=approx_tokens,
+            seen_engine_requests=engine_seen_requests_reject,
+        )
+
+    with TestClient(compact_app) as tc_cmp:
+        compact_res = _eval_compaction_overflow_check(
+            tc_cmp,
+            headers=auth_hdrs,
+            model=model,
+            messages=big_msgs,
+            pinned_fact=pinned_fact,
+            approx_tokens=approx_tokens,
+            compaction_log=getattr(compact_app.state, "compaction_log", None),
+            seen_engine_requests=engine_seen_requests_compact,
+        )
 
     # Real negative control: context guard disabled (limit_override=None, unguarded engine) MUST FAIL the default check
     neg_seen: list[dict[str, Any]] | None = None
@@ -360,15 +365,15 @@ def run_g6_overflow(
             neg_guard_off_app, neg_seen = None, None
 
     if neg_guard_off_app is not None:
-        tc_neg = TestClient(neg_guard_off_app)
-        neg_check = _eval_default_overflow_check(
-            tc_neg,
-            headers=auth_hdrs,
-            model=model,
-            messages=big_msgs,
-            approx_tokens=approx_tokens,
-            seen_engine_requests=neg_seen,
-        )
+        with TestClient(neg_guard_off_app) as tc_neg:
+            neg_check = _eval_default_overflow_check(
+                tc_neg,
+                headers=auth_hdrs,
+                model=model,
+                messages=big_msgs,
+                approx_tokens=approx_tokens,
+                seen_engine_requests=neg_seen,
+            )
         observed_neg = "PASS" if neg_check["passed"] else "FAIL"
         neg_ctrl = {
             "description": "Context guard disabled must FAIL the overflow rejection check",
