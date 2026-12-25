@@ -920,3 +920,101 @@ def test_w4_tuning_stamps_lora_enabled_in_fp_backend_flags_and_hash(tmp_path: Pa
     assert rc == 0
     dry = json.loads(capsys.readouterr().out)
     assert data["winner_config_hash"] == dry["config_hash"]
+
+
+# ---------------------------------------------------------------------------
+# W5: run_g2_ollama over real loopback TCP sockets (no closed event-loop pool)
+# ---------------------------------------------------------------------------
+
+
+def test_w5_g2_ollama_live_loopback_socket() -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from scripts import run_gate_checks as rgc
+
+    class _FakeOllamaHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, obj: dict[str, Any], status: int = 200) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/tags":
+                self._send_json({"models": [{"name": "smollm2:135m"}]})
+            elif self.path == "/api/ps":
+                self._send_json({"models": [{"name": "smollm2:135m", "model": "smollm2:135m", "context_length": 8192}]})
+            else:
+                self._send_json({"error": "not found"}, status=404)
+
+        def do_POST(self) -> None:  # noqa: N802
+            body = self._read_body()
+            if self.path == "/api/show":
+                self._send_json({"parameters": "num_ctx 8192", "model_info": {"llama.context_length": 8192}})
+            elif self.path == "/v1/chat/completions":
+                self._send_json({
+                    "id": "chatcmpl-loop",
+                    "object": "chat.completion",
+                    "model": body.get("model", "smollm2:135m"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+                })
+            elif self.path == "/api/chat":
+                if body.get("stream", True):
+                    ndjson = (
+                        json.dumps({"model": body.get("model", "smollm2:135m"), "message": {"role": "assistant", "content": "OK"}, "done": True})
+                        + "\n"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Content-Length", str(len(ndjson)))
+                    self.end_headers()
+                    self.wfile.write(ndjson)
+                else:
+                    self._send_json({"model": body.get("model", "smollm2:135m"), "message": {"role": "assistant", "content": "OK"}, "done": True})
+            elif self.path == "/api/generate":
+                if body.get("stream", True):
+                    ndjson = (
+                        json.dumps({"model": body.get("model", "smollm2:135m"), "response": "OK", "done": True})
+                        + "\n"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Content-Length", str(len(ndjson)))
+                    self.end_headers()
+                    self.wfile.write(ndjson)
+                else:
+                    self._send_json({"model": body.get("model", "smollm2:135m"), "response": "OK", "done": True})
+            else:
+                self._send_json({"error": "not found"}, status=404)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOllamaHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        res = rgc.run_g2_ollama(ollama_url=f"http://127.0.0.1:{port}", fake=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert res["status"] == "PASS", res
+    assert res["metrics"]["model_tested"] == "smollm2:135m"
+    assert res["checks"] == {
+        "tags_200": True,
+        "v1_no_token_401": True,
+        "v1_chat_200": True,
+        "native_api_chat_200": True,
+    }
