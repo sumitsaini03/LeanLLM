@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fixed benchmark runner (v2) for LeanLLM-6GB — P7, P9, P10, P14.
 
-Executes deterministic prompt mixes through the local telemetry proxy (127.0.0.1:8787):
+Executes deterministic prompt mixes through the local LeanLLM gateway (127.0.0.1:8787):
   - `mixed` (legacy default): short math/JSON/tool + shared ~2,052-tok prefix + legacy `long_4k`
       NOTE: legacy `long_4k` measured 14,939 chars = 6,294 actual Qwen4 tokens (NOT 4,000!).
   - `long_8k` / `long_16k` / `long_28k` / `long_sweep`: calibrated ~8K, ~16K, ~28K prompts (P7)
@@ -274,7 +274,7 @@ def _finalize_completion_result(
     raw_reasoning: str,
     tool_calls: list[dict[str, Any]],
     finish_reason: str | None,
-    ttft_ms: float,
+    ttft_ms: float | None,
     total_ms: float,
     timings: dict[str, Any],
     usage: dict[str, Any],
@@ -296,7 +296,7 @@ def _finalize_completion_result(
         "reasoning_chars": len(combined_reasoning),
         "tool_calls": tool_calls,
         "finish_reason": finish_reason,
-        "ttft_ms": round(ttft_ms, 1),
+        "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
         "total_ms": round(total_ms, 1),
         "timings": timings,
         "usage": usage,
@@ -309,6 +309,20 @@ def _finalize_completion_result(
     res["truncated"] = truncated
     res["truncation_reason"] = trunc_reason
     return res
+
+
+def _has_meaningful_tool_call_delta(tool_calls: Any) -> bool:
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return False
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        if tc.get("id"):
+            return True
+        fn = tc.get("function") or {}
+        if isinstance(fn, dict) and (fn.get("name") or fn.get("arguments")):
+            return True
+    return False
 
 
 def _stream_completion(
@@ -324,65 +338,107 @@ def _stream_completion(
     finish_reason: str | None = None
     t0 = time.perf_counter()
     t_first: float | None = None
+    prev_tok_ts: float | None = None
+    itl_samples_ms: list[float] = []
     timings: dict[str, Any] = {}
     usage: dict[str, Any] = {}
+    status_code = 200
     req_payload = {**payload, "stream": True}
     req_payload.setdefault("stream_options", {"include_usage": True})
 
-    with client.stream("POST", url, json=req_payload, headers=headers, timeout=timeout_s) as resp:
-        resp.raise_for_status()
-        for line in resp.iter_lines():
-            if not line or not line.startswith("data:"):
-                continue
-            raw = line[5:].strip()
-            if not raw or raw == "[DONE]":
-                continue
-            try:
-                evt = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(evt.get("timings"), dict):
-                timings = {**timings, **evt["timings"]}
-            if isinstance(evt.get("usage"), dict):
-                usage = evt["usage"]
-                ptd = usage.get("prompt_tokens_details")
-                if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
-                    timings.setdefault("cache_n", int(ptd["cached_tokens"]))
-            for ch in evt.get("choices") or ():
-                if ch.get("finish_reason") is not None:
-                    finish_reason = str(ch["finish_reason"])
-                delta = ch.get("delta") or {}
-                txt = delta.get("content") or ""
-                rc = delta.get("reasoning_content") or ""
-                if txt:
-                    if t_first is None:
-                        t_first = time.perf_counter()
-                    text_parts.append(txt)
-                if rc:
-                    if t_first is None:
-                        t_first = time.perf_counter()
-                    reasoning_parts.append(rc)
-                for tc in delta.get("tool_calls") or ():
-                    if t_first is None:
-                        t_first = time.perf_counter()
+    def _mark_meaningful_event() -> None:
+        nonlocal t_first, prev_tok_ts
+        now = time.perf_counter()
+        if t_first is None:
+            t_first = now
+        elif prev_tok_ts is not None:
+            itl_samples_ms.append(round((now - prev_tok_ts) * 1000.0, 3))
+        prev_tok_ts = now
+
+    def _handle_sse_data(raw_data: str) -> None:
+        nonlocal finish_reason, timings, usage
+        raw = raw_data.strip()
+        if not raw or raw == "[DONE]":
+            return
+        try:
+            evt = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if isinstance(evt.get("timings"), dict):
+            timings = {**timings, **evt["timings"]}
+        if isinstance(evt.get("usage"), dict):
+            usage = evt["usage"]
+            ptd = usage.get("prompt_tokens_details")
+            if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
+                timings.setdefault("cache_n", int(ptd["cached_tokens"]))
+        for ch in evt.get("choices") or ():
+            if ch.get("finish_reason") is not None:
+                finish_reason = str(ch["finish_reason"])
+            delta = ch.get("delta") or {}
+            txt = delta.get("content")
+            rc = delta.get("reasoning_content")
+            if not rc:
+                rc = delta.get("reasoning")
+            tcs = delta.get("tool_calls")
+            has_txt = isinstance(txt, str) and len(txt) > 0
+            has_rc = isinstance(rc, str) and len(rc) > 0
+            has_tc = _has_meaningful_tool_call_delta(tcs)
+            # TTFT triggers ONLY on real content, reasoning, or tool-call output (never role-only/keepalive)
+            if has_txt or has_rc or has_tc:
+                _mark_meaningful_event()
+            if has_txt:
+                text_parts.append(txt)
+            if has_rc:
+                reasoning_parts.append(rc)
+            if has_tc:
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
                     idx = int(tc.get("index", 0))
-                    entry = tool_map.setdefault(idx, {"function": {"name": "", "arguments": ""}})
+                    entry = tool_map.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        entry["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        entry["type"] = str(tc["type"])
                     fn = tc.get("function") or {}
                     if fn.get("name"):
-                        entry["function"]["name"] = str(fn["name"])
+                        nm = str(fn["name"])
+                        entry["function"]["name"] = nm if not entry["function"]["name"] or entry["function"]["name"] == nm else entry["function"]["name"] + nm
                     if fn.get("arguments"):
                         entry["function"]["arguments"] += str(fn["arguments"])
+
+    with client.stream("POST", url, json=req_payload, headers=headers, timeout=timeout_s) as resp:
+        status_code = resp.status_code
+        resp.raise_for_status()
+        event_data_lines: list[str] = []
+        for line in resp.iter_lines():
+            if line == "":
+                if event_data_lines:
+                    _handle_sse_data("\n".join(event_data_lines))
+                    event_data_lines.clear()
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                event_data_lines.append(line[5:].lstrip(" "))
+        if event_data_lines:
+            _handle_sse_data("\n".join(event_data_lines))
+
     t_end = time.perf_counter()
-    return _finalize_completion_result(
+    ttft_val: float | None = ((t_first - t0) * 1000.0) if t_first is not None else None
+    out = _finalize_completion_result(
         raw_content="".join(text_parts),
         raw_reasoning="".join(reasoning_parts),
         tool_calls=[tool_map[k] for k in sorted(tool_map)],
         finish_reason=finish_reason,
-        ttft_ms=((t_first or t_end) - t0) * 1000.0,
+        ttft_ms=ttft_val,
         total_ms=(t_end - t0) * 1000.0,
         timings=timings,
         usage=usage,
     )
+    out["itl_samples_ms"] = itl_samples_ms
+    out["status_code"] = status_code
+    return out
 
 
 def _non_stream_completion(
@@ -789,8 +845,26 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         f"retry={int(enable_retry)}(max=1), stream={stream_mode}"
     )
 
-    api_key = (getattr(args, "api_key", "") or os.environ.get("LEANLLM_API_KEY", "")).strip()
-    base_auth_hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    gw_token = (getattr(args, "gateway_token", "") or os.environ.get("LEANLLM_GATEWAY_TOKEN", "")).strip()
+    if not gw_token and not getattr(args, "direct_baseline", False):
+        try:
+            from scripts.evidence_schema import resolve_caller_gateway_token
+
+            gw_token = resolve_caller_gateway_token(None) or ""
+        except Exception:
+            gw_token = ""
+    base_auth_hdrs = {"Authorization": f"Bearer {gw_token}"} if gw_token else {}
+    engine_auth_hdrs: dict[str, str] = {}
+    if getattr(args, "engine_key_file", ""):
+        from server.security import load_engine_key_file
+
+        eng_key = load_engine_key_file(args.engine_key_file, repo_root=REPO_ROOT)
+        engine_auth_hdrs = {"Authorization": f"Bearer {eng_key}"}
+
+    direct_baseline = bool(getattr(args, "direct_baseline", False))
+    target_base = direct_base if direct_baseline else bridge
+    target_auth_hdrs = engine_auth_hdrs if direct_baseline else base_auth_hdrs
+    warmup_auth_hdrs = engine_auth_hdrs if (args.engine_direct_url and args.engine_direct_url.rstrip("/") != bridge) else base_auth_hdrs
 
     with httpx.Client(timeout=args.timeout) as client:
         # 1. Warm-up turns (STRICTLY excluded from run record!)
@@ -806,31 +880,78 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "max_tokens": 8,
                     "temperature": 0.0,
                 },
-                headers={"Content-Type": "application/json", **base_auth_hdrs},
+                headers={"Content-Type": "application/json", **warmup_auth_hdrs},
                 stream=stream_mode,
                 timeout_s=args.timeout,
             )
             print(f"ttft={w_res['ttft_ms']}ms total={w_res['total_ms']}ms fin={w_res['finish_reason']}")
 
-        # 2. Start fingerprinted run on telemetry bridge
-        start_resp = client.post(
-            f"{bridge}/api/runs/start",
-            json={
-                "label": args.label,
-                "engine": args.engine,
-                "build": args.build,
-                "model": args.model,
-                "quant": args.quant,
-                "kv": args.kv,
-                "ctx": args.ctx,
-                "flags": flags_dict,
-                "flags_raw": args.flags_raw,
-                "notes": notes,
-            },
-        )
-        start_resp.raise_for_status()
-        run_id = start_resp.json()["run_id"]
-        print(f"Started run_id={run_id} ({n_turns} turns, suite={args.suite}, weakened={args.weakened_config})")
+        # Inspect gateway /health and /props to stamp truthful config_hash & fingerprint
+        run_config_hash: str | None = None
+        run_config_hash_full: str | None = None
+        props_snap: dict[str, Any] | None = None
+        try:
+            rh = client.get(f"{target_base}/health", headers=target_auth_hdrs, timeout=5.0)
+            if rh.status_code == 200:
+                hj = rh.json()
+                run_config_hash = hj.get("config_hash")
+                run_config_hash_full = hj.get("config_hash_full")
+        except Exception:
+            pass
+        try:
+            rp = client.get(f"{target_base}/props", headers=target_auth_hdrs, timeout=5.0)
+            if rp.status_code == 200:
+                props_snap = rp.json()
+        except Exception:
+            pass
+
+        if args.engine_cmd_json:
+            from scripts.evidence_schema import canonical_config_hash, parse_engine_fingerprint_compat
+
+            eng_cmd = json.loads(args.engine_cmd_json)
+            req_defaults = {
+                "temperature": float(args.temperature),
+                "top_k": args.top_k,
+                "top_p": args.top_p,
+                "min_p": args.min_p,
+                "repeat_penalty": args.repeat_penalty,
+                "reasoning_budget": args.thinking_budget,
+                "reasoning_format": args.reasoning_format,
+            }
+            eng_fp = parse_engine_fingerprint_compat(eng_cmd, props=props_snap, request_defaults=req_defaults)
+            if not run_config_hash:
+                h16, h64 = canonical_config_hash({"backend_type": "llamacpp", "engine_args": eng_cmd, "request_defaults": req_defaults, "backend_flags": {}})
+                run_config_hash, run_config_hash_full = h16, h64
+        else:
+            eng_fp = None
+
+        # 2. Start fingerprinted run on gateway (skipped in --direct-baseline mode)
+        if direct_baseline:
+            from server.metrics_core import make_run_id
+
+            run_id = make_run_id(args.engine, args.label)
+            print(f"Started direct baseline run_id={run_id} ({n_turns} turns, suite={args.suite})")
+        else:
+            start_resp = client.post(
+                f"{bridge}/api/runs/start",
+                headers=base_auth_hdrs,
+                json={
+                    "label": args.label,
+                    "engine": args.engine,
+                    "build": args.build,
+                    "model": args.model,
+                    "quant": args.quant,
+                    "kv": args.kv,
+                    "ctx": args.ctx,
+                    "config_hash": run_config_hash,
+                    "flags": flags_dict,
+                    "flags_raw": args.flags_raw,
+                    "notes": notes,
+                },
+            )
+            start_resp.raise_for_status()
+            run_id = start_resp.json()["run_id"]
+            print(f"Started run_id={run_id} ({n_turns} turns, suite={args.suite}, weakened={args.weakened_config})")
 
         harness_turns: list[dict[str, Any]] = []
         compaction_events: list[dict[str, Any]] = []
@@ -845,7 +966,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "X-LeanLLM-Quant": args.quant,
                 "X-LeanLLM-KV": args.kv,
                 "X-LeanLLM-Ctx": str(args.ctx),
-                **base_auth_hdrs,
+                **target_auth_hdrs,
             }
 
             if args.suite == "long_session":
@@ -884,11 +1005,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     template_kwargs=template_kwargs,
                 )
                 def _grade_attempt(att: dict[str, Any], *, will_retry: bool, _task_name: str = case["task_name"]) -> None:
+                    if direct_baseline:
+                        return
                     label_name = f"{_task_name}#attempt1" if will_retry else (
                         f"{_task_name}#retry1" if att["attempt"] == 2 else _task_name
                     )
                     client.post(
                         f"{bridge}/api/runs/{run_id}/grade",
+                        headers=base_auth_hdrs,
                         json={
                             "tool_parsed": att["tool_parsed"],
                             "task_passed": att["task_passed"],
@@ -898,7 +1022,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
                 outcome = _run_turn_with_single_retry(
                     client,
-                    f"{bridge}/v1/chat/completions",
+                    f"{target_base}/v1/chat/completions",
                     payload,
                     hdrs,
                     case,
@@ -926,12 +1050,15 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
                 turn_rec = {
                     "turn_idx": idx,
+                    "turn_status": "ok",
+                    "status_code": final_res.get("status_code", 200),
                     "category": case["category"],
                     "task_name": case["task_name"],
                     "target_context_tokens": case.get("target_context_tokens"),
                     "approx_prompt_tokens": approx_tok,
                     "tokenized_prompt_tokens": tokenized_tok,
                     "reported_prompt_tokens": att1["reported_prompt_tokens"],
+                    "completion_tokens": final_res.get("completion_tokens"),
                     "cache_n": att1["cache_n"],
                     "prompt_n": att1["prompt_n"],
                     "cache_class": cache_class,
@@ -939,6 +1066,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "compaction_event": comp_evt,
                     "ttft_ms": att1["ttft_ms"],
                     "final_ttft_ms": final_res["ttft_ms"],
+                    "itl_samples_ms": final_res.get("itl_samples_ms", []),
                     "total_ms": final_res["total_ms"],
                     "finish_reason": final_res["finish_reason"],
                     "content_chars": final_res["content_chars"],
@@ -965,9 +1093,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     else:
                         mgr.commit_turn(case["user_msg"], case["deterministic_reply"])
 
+                ttft_disp = f"{att1['ttft_ms']:7.1f}ms" if att1["ttft_ms"] is not None else "    N/A"
                 print(
                     f"[{idx:02d}/{n_turns}] {case['category']:18s} "
-                    f"ttft={att1['ttft_ms']:7.1f}ms cache={cache_class:9s} "
+                    f"ttft={ttft_disp} cache={cache_class:9s} "
                     f"ptok={att1['reported_prompt_tokens']} cache_n={att1['cache_n']} prompt_n={att1['prompt_n']} "
                     f"fin={final_res['finish_reason']} retry={outcome['retry_count']} "
                     f"task={'PASS' if final_eval['task_passed'] else 'FAIL'} "
@@ -978,16 +1107,20 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             print(f"ERROR during run {run_id}: {err_msg}", file=sys.stderr)
 
         wall_s = round(max(0.001, time.monotonic() - t_run_start), 3)
-        fin_resp = client.post(
-            f"{bridge}/api/runs/{run_id}/finish",
-            json={
-                "status": "failed" if err_msg else "finished",
-                "wall_window_s": wall_s,
-                "error": err_msg,
-            },
-        )
-        fin_resp.raise_for_status()
-        rec = fin_resp.json()
+        if direct_baseline:
+            rec = {"run_id": run_id, "status": "failed" if err_msg else "finished", "summary": {}}
+        else:
+            fin_resp = client.post(
+                f"{bridge}/api/runs/{run_id}/finish",
+                headers=base_auth_hdrs,
+                json={
+                    "status": "failed" if err_msg else "finished",
+                    "wall_window_s": wall_s,
+                    "error": err_msg,
+                },
+            )
+            fin_resp.raise_for_status()
+            rec = fin_resp.json()
         sm = rec.get("summary") or {}
         hsum = summarize_harness_turns(
             harness_turns,
@@ -995,16 +1128,23 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             weakened_config=args.weakened_config,
         )
         report = {
+            "schema_version": "run-record-v1",
+            "run_type": "g5_direct_baseline" if direct_baseline else "g5_session",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "run_id": run_id,
             "label": args.label,
             "suite_version": BENCH_SUITE_VERSION,
             "suite": args.suite,
             "status": rec["status"],
+            "config_hash": run_config_hash,
+            "config_hash_full": run_config_hash_full,
+            "fingerprint": eng_fp,
             "error": err_msg,
             "wall_window_s": wall_s,
             "notes": notes,
             "flags": flags_dict,
+            "code_passed": hsum["code_passed"],
+            "code_total": hsum["code_total"],
             "harness_summary": hsum,
             "bridge_summary": sm,
             "turns": harness_turns,
@@ -1093,7 +1233,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--reprefill-threshold", type=float, default=0.50, help="cache_n/(cache_n+prompt_n) below this counts as reprefill.")
     p.add_argument("--tokenize-check", action="store_true", default=False, help="Query engine POST /tokenize to log exact token counts.")
     # Auth, Output & dry-run
-    p.add_argument("--api-key", default="", help="Bearer API key for llama-server (defaults to LEANLLM_API_KEY env var).")
+    p.add_argument("--gateway-token", default="", help="Bearer token for LeanLLM gateway (defaults to LEANLLM_GATEWAY_TOKEN env var).")
+    p.add_argument("--engine-key-file", default="", help="Engine API key file used only in --direct-baseline mode or direct warmup.")
+    p.add_argument("--direct-baseline", action="store_true", default=False, help="Call --engine-direct-url directly and emit g5_direct_baseline run record.")
+    p.add_argument("--engine-cmd-json", default="", help="Optional JSON array of launched llama-server argv for truthful fingerprint & config_hash.")
     p.add_argument("--out-json", default="", help="Harness report path (defaults to benchmarks/harness_reports/<run_id>.json).")
     p.add_argument("--no-save-report", action="store_true", default=False)
     p.add_argument("--dry-run", action="store_true", default=False, help="Inspect plan & approx token counts without calling any server.")
