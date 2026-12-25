@@ -993,8 +993,15 @@ class SessionContextManager:
         dropped = 0
         min_keep = max(0, min(self.keep_recent_messages, len(self.history)))
         while len(self.history) > min_keep and estimate_messages_tokens(self.build_messages(next_user_msg)) > target_tok:
-            # Drop a user+assistant pair together when possible to preserve role alternation
-            remove_n = 2 if (len(self.history) - min_keep) >= 2 and self.history[0].get("role") == "user" else 1
+            # Drop a user+assistant (plus matching tool results) unit atomically
+            if (len(self.history) - min_keep) >= 2 and self.history[0].get("role") == "user":
+                remove_n = 2
+                while remove_n < (len(self.history) - min_keep) and self.history[remove_n].get("role") == "tool":
+                    remove_n += 1
+            else:
+                remove_n = 1
+                while remove_n < (len(self.history) - min_keep) and self.history[remove_n].get("role") == "tool":
+                    remove_n += 1
             for _ in range(remove_n):
                 old = self.history.pop(0)
                 dropped += 1
@@ -1007,6 +1014,11 @@ class SessionContextManager:
             dropped += 1
             if self.compact_strategy == "sliding_summary":
                 self.summary_lines.append(self._summarize_message(old))
+            while len(self.history) > 2 and self.history[0].get("role") == "tool":
+                old_t = self.history.pop(0)
+                dropped += 1
+                if self.compact_strategy == "sliding_summary":
+                    self.summary_lines.append(self._summarize_message(old_t))
 
         final_msgs = self.build_messages(next_user_msg)
         est_after = estimate_messages_tokens(final_msgs)
@@ -1025,6 +1037,38 @@ class SessionContextManager:
     def commit_turn(self, user_msg: dict[str, Any], assistant_text: str) -> None:
         self.history.append(user_msg)
         self.history.append({"role": "assistant", "content": assistant_text})
+
+    def commit_tool_turn(
+        self,
+        user_msg: dict[str, Any],
+        tool_calls: list[dict[str, Any]],
+        tool_result_content: str,
+        *,
+        assistant_content: str = "",
+        turn_idx: int = 0,
+    ) -> None:
+        """Append atomic user -> assistant(tool_calls) -> tool result(s) history entries."""
+        norm_tcs: list[dict[str, Any]] = []
+        tool_msgs: list[dict[str, Any]] = []
+        for j, tc in enumerate(tool_calls, start=1):
+            tc_id = str(tc.get("id") or f"call_t{turn_idx}_{j}")
+            fn = tc.get("function") or {}
+            norm_tcs.append({
+                "id": tc_id,
+                "type": str(tc.get("type") or "function"),
+                "function": {
+                    "name": str(fn.get("name") or ""),
+                    "arguments": str(fn.get("arguments") or "{}"),
+                },
+            })
+            tool_msgs.append({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": tool_result_content,
+            })
+        self.history.append(user_msg)
+        self.history.append({"role": "assistant", "content": assistant_content, "tool_calls": norm_tcs})
+        self.history.extend(tool_msgs)
 
 
 def classify_cache_event(
