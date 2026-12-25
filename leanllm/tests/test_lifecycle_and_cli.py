@@ -230,3 +230,66 @@ def test_doctor_reports_unreachable_ok_false_strict_exit_and_ollama_api_ps(
     assert doc["context_size"] == 32768
     assert doc["context_limit_source"] == "ollama_api_ps"
     assert all(not (p == "/api/show" and body == {"name": "default"}) for _, p, body in calls)
+
+
+def test_doctor_sends_engine_key_only_on_props_and_never_leaks_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    key_val = "engine-test-props-key-987654"
+    key_file = tmp_path / "engine.key"
+    key_file.write_text(key_val + "\n", encoding="utf-8")
+    seen_calls: list[tuple[str, dict]] = []
+
+    class _Resp:
+        def __init__(self, code, data):
+            self.status_code = code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    class _FakeLlamaClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def get(self, path, headers=None, *a, **kw):
+            hdrs = dict(headers or {})
+            seen_calls.append((path, hdrs))
+            if path == "/health":
+                return _Resp(200, {"status": "ok"})
+            if path == "/props":
+                if hdrs.get("Authorization") == f"Bearer {key_val}":
+                    return _Resp(200, {"default_generation_settings": {"n_ctx": 32768}, "total_slots": 1})
+                return _Resp(401, {"error": "unauthorized"})
+            return _Resp(404, {})
+
+    monkeypatch.setattr(httpx, "Client", _FakeLlamaClient)
+    rc = cli_mod.main(
+        [
+            "doctor",
+            "--backend",
+            "llamacpp",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--api-key-file",
+            str(key_file),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    raw_out = capsys.readouterr().out
+    assert key_val not in raw_out
+    rep = json.loads(raw_out)
+    assert rep["context_size"] == 32768
+    assert rep["context_limit_source"] == "llamacpp_props"
+    health_hdrs = [h for p, h in seen_calls if p == "/health"]
+    props_hdrs = [h for p, h in seen_calls if p == "/props"]
+    assert health_hdrs and all("Authorization" not in h for h in health_hdrs)
+    assert props_hdrs and props_hdrs[0].get("Authorization") == f"Bearer {key_val}"
+

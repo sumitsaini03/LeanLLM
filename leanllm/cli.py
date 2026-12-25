@@ -164,11 +164,18 @@ def run_doctor(
     url: str | None = None,
     gateway_port: int = 8787,
     engine_port: int = 8080,
+    api_key_file: str | None = None,
+    local_config: str | None = None,
 ) -> dict[str, Any]:
     """Inspect engine, VRAM, RAM, ports, flags, and context size truthfully."""
     raw_url = url or f"{_HTTP}://127.0.0.1:{engine_port}"
     target_url = normalize_url_safe(raw_url)
-    adapter = create_adapter(backend, target_url)
+    engine_key: str | None = None
+    if backend != "ollama":
+        key_file = api_key_file or load_local_config(local_config, warn_ignored=False).get("api_key_file")
+        if key_file:
+            engine_key = load_engine_key_file(key_file, repo_root=REPO_ROOT)
+    adapter = create_adapter(backend, target_url, engine_api_key=engine_key)
     adapter.base_url = target_url
     vm = psutil.virtual_memory()
     report: dict[str, Any] = {
@@ -200,7 +207,8 @@ def run_doctor(
             report["engine_http_status"] = r.status_code
 
             if adapter.backend_type == "llamacpp":
-                rp = client.get("/props")
+                # Attach engine key ONLY on /props probe (never on unauth /health, never printed/returned).
+                rp = client.get("/props", headers=adapter.upstream_headers())
                 if rp.status_code == 200:
                     props = rp.json()
                     n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
@@ -208,6 +216,10 @@ def run_doctor(
                         report["context_size"] = n_ctx
                         report["context_limit_source"] = "llamacpp_props"
                     report["total_slots"] = props.get("total_slots")
+                elif rp.status_code == 401:
+                    report["warnings"].append(
+                        "llama.cpp /props returned 401; pass --api-key-file (or set api_key_file in local.json) to read context_size."
+                    )
             elif adapter.backend_type == "ollama":
                 ctx_len, ctx_src, chk = _probe_ollama_context(client)
                 report["context_size"] = ctx_len
@@ -238,8 +250,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             url=args.url,
             gateway_port=args.gateway_port,
             engine_port=args.engine_port,
+            api_key_file=args.api_key_file,
+            local_config=args.local_config,
         )
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -652,6 +666,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--url", help="Upstream server base URL")
     p_doc.add_argument("--gateway-port", type=int, default=8787)
     p_doc.add_argument("--engine-port", type=int, default=8080)
+    p_doc.add_argument("--api-key-file", default=None, help="Path to engine API key file (used only for /props probe)")
+    p_doc.add_argument("--local-config", default=None, help="Optional path to local.json (paths only)")
     p_doc.add_argument("--json", action="store_true", default=False)
     p_doc.add_argument("--strict", action="store_true", default=False, help="Exit nonzero if engine is unreachable")
     p_doc.set_defaults(func=_cmd_doctor)
