@@ -157,10 +157,23 @@ def _make_mounted_app(tmp_path: Path, **kwargs):
     from server.dashboard_api import create_dashboard_router
 
     deps, store, http_client = _make_deps(tmp_path, **kwargs)
+    non_loopback = bool(kwargs.get("non_loopback", False))
+    token = kwargs.get("token", TEST_TOKEN)
+    config_hash = kwargs.get("config_hash", "a1b2c3d4e5f60718")
     adapter = LlamaCppAdapter("http://127.0.0.1:8080", mode="managed", engine_api_key=ENGINE_SECRET)
-    sec = GatewaySecurityConfig(bind_host="127.0.0.1", port=8787, gateway_token=TEST_TOKEN)
-    app = create_gateway_app(adapter, sec, http_client=http_client)
-    app.include_router(create_dashboard_router(deps))
+    sec = GatewaySecurityConfig(
+        bind_host="0.0.0.0" if non_loopback else "127.0.0.1",
+        port=8787,
+        gateway_token=token,
+    )
+    app = create_gateway_app(
+        adapter,
+        sec,
+        http_client=http_client,
+        telemetry_store=store,
+        config_hash=config_hash,
+        dashboard_router_factory=lambda _gw_deps: create_dashboard_router(deps),
+    )
     return app, deps, store
 
 
@@ -342,13 +355,19 @@ def test_all_state_changing_post_routes_require_token(tmp_path: Path) -> None:
             assert client.post(path, json=body).status_code == 401, f"{path} allowed unauth POST"
             assert client.post(path, json=body, headers=_auth_headers("wrong")).status_code == 401
 
-        # Authorized lifecycle succeeds
+        # Authorized lifecycle succeeds and uses authoritative deps.get_config_hash()
         started = client.post(
             "/api/runs/start",
-            json={"label": "auth-run", "engine": "llamacpp", "model": "qwen4"},
+            json={
+                "label": "auth-run",
+                "engine": "llamacpp",
+                "model": "qwen4",
+                "config_hash": "0000000000000000",
+            },
             headers=_auth_headers(),
         )
         assert started.status_code == 200
+        assert started.json()["record"]["fingerprint"]["config_hash"] == "a1b2c3d4e5f60718"
         run_id = started.json()["run_id"]
         assert client.get(f"/api/runs/{run_id}").status_code == 200
         assert client.get("/api/runs/../../etc/passwd").status_code in (400, 404)
@@ -746,4 +765,97 @@ def test_router_works_with_minimal_protocol_store_and_validates_400_queries(tmp_
         assert client.get("/api/kpis").json()["backend_type"] == "ollama"
         assert client.post("/api/sync_rate", json={"mode": "10"}, headers=_auth_headers()).status_code == 200
         assert client.post("/api/sync_rate", json={"mode": "bad"}, headers=_auth_headers()).status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# 8. Default create_gateway_app auto-mount integration (loopback & non-loopback)
+# ---------------------------------------------------------------------------
+
+def _make_isolated_store(tmp_path: Path):
+    from server.dashboard_api import DashboardTelemetryStore
+
+    return DashboardTelemetryStore(
+        runs_dir=tmp_path / "runs",
+        csv_path=tmp_path / "results.csv",
+        turns_jsonl_path=tmp_path / "turns_v2.jsonl",
+        baselines_path=tmp_path / "baselines.json",
+        gpu_reader=lambda: None,
+        smi_reader=lambda: None,
+        cpu_energy_enabled=False,
+    )
+
+
+def test_gateway_default_automount_loopback(tmp_path: Path) -> None:
+    store = _make_isolated_store(tmp_path)
+    adapter = LlamaCppAdapter("http://127.0.0.1:8080", mode="managed", engine_api_key=ENGINE_SECRET)
+    sec = GatewaySecurityConfig(bind_host="127.0.0.1", port=8787, gateway_token=TEST_TOKEN)
+    app = create_gateway_app(
+        adapter,
+        sec,
+        telemetry_store=store,
+        config_hash="deadbeef01234567",
+    )
+    with TestClient(app) as client:
+        kpis = client.get("/api/kpis")
+        assert kpis.status_code == 200
+        assert kpis.json()["config_hash"] == "deadbeef01234567"
+        assert kpis.json()["backend_type"] == "llamacpp"
+        assert client.post("/api/sync_rate", json={"mode": "10"}).status_code == 401
+        assert client.post("/api/sync_rate", json={"mode": "10"}, headers=_auth_headers()).status_code == 200
+        assert store.sync_info()["mode"] == "10"
+
+        with client.websocket_connect("/ws/telemetry") as ws:
+            init = ws.receive_json()
+            assert init["type"] == "init"
+            ws.send_json({"cmd": "ping", "t": 7.0})
+            assert ws.receive_json()["type"] == "pong"
+            ws.send_json({"cmd": "set_hz", "mode": "50"})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert err["code"] == "unauthorized"
+            assert store.sync_info()["mode"] == "10"
+
+            ws.send_json({"cmd": "auth", "token": TEST_TOKEN})
+            assert ws.receive_json()["type"] == "auth_ok"
+            ws.send_json({"cmd": "set_hz", "mode": "50"})
+            saw_sync = False
+            for _ in range(6):
+                msg = ws.receive_json()
+                if msg.get("type") == "sync_rate" and msg.get("data", {}).get("mode") == "50":
+                    saw_sync = True
+                    break
+            assert saw_sync
+            assert store.sync_info()["mode"] == "50"
+
+
+def test_gateway_default_automount_non_loopback(tmp_path: Path) -> None:
+    store = _make_isolated_store(tmp_path)
+    adapter = LlamaCppAdapter("http://127.0.0.1:8080", mode="managed", engine_api_key=ENGINE_SECRET)
+    sec = GatewaySecurityConfig(bind_host="0.0.0.0", port=8787, gateway_token=TEST_TOKEN)
+    app = create_gateway_app(
+        adapter,
+        sec,
+        telemetry_store=store,
+        config_hash="deadbeef01234567",
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/kpis").status_code == 401
+        ok_kpis = client.get("/api/kpis", headers=_auth_headers())
+        assert ok_kpis.status_code == 200
+        assert ok_kpis.json()["config_hash"] == "deadbeef01234567"
+        assert client.post("/api/sync_rate", json={"mode": "10"}).status_code == 401
+        assert client.post("/api/sync_rate", json={"mode": "10"}, headers=_auth_headers()).status_code == 200
+
+        # Unauthenticated WS handshake rejected before accept()
+        with pytest.raises(Exception):
+            with client.websocket_connect("/ws/telemetry") as ws:
+                ws.receive_json()
+
+        # Authenticated WS handshake accepted
+        with client.websocket_connect("/ws/telemetry", headers=_auth_headers()) as ws:
+            init = ws.receive_json()
+            assert init["type"] == "init"
+            ws.send_json({"cmd": "ping", "t": 9.0})
+            assert ws.receive_json()["type"] == "pong"
+
 

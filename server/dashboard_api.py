@@ -2539,7 +2539,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                 "ctx": body.get("ctx"),
                 "flags": body.get("flags", {}),
                 "flags_raw": body.get("flags_raw", ""),
-                "config_hash": body.get("config_hash") or deps.get_config_hash(),
+                "config_hash": deps.get_config_hash(),
                 "hardware": body.get("hardware") or {
                     "gpu": hw.get("gpu_name"),
                     "driver": hw.get("driver_version"),
