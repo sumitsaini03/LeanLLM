@@ -84,6 +84,14 @@
             <span class="visually-hidden theme-label-light">Switch to light theme</span>
           </button>
 
+          <button type="button" id="btn-open-auth" class="btn btn-quiet" aria-haspopup="dialog" aria-label="Configure gateway access token">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="3" y="7" width="10" height="7" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span id="auth-btn-label">Token</span>
+          </button>
+
           <button type="button" id="btn-open-import" class="btn btn-primary" aria-haspopup="dialog">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M8 10.5V2.5M4.5 6L8 2.5 11.5 6M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
@@ -861,7 +869,7 @@
             <dd class="mono tabular" id="live-sync-stat">—</dd>
           </div>
           <div class="spec-row">
-            <dt>Engine (:8080 / :8095)</dt>
+            <dt>Active engine</dt>
             <dd class="mono tabular" id="live-engine-stat">Offline</dd>
           </div>
           <div class="spec-row">
@@ -1150,6 +1158,31 @@
       <div class="dialog-actions">
         <button type="button" data-close-dialog="clear-dialog" class="btn">Keep runs</button>
         <button type="submit" class="btn btn-danger-solid">Clear all</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- GATEWAY ACCESS TOKEN MODAL -->
+  <dialog id="auth-dialog" class="modal-dialog modal-compact" closedby="any" aria-labelledby="auth-dialog-title">
+    <form id="auth-form" novalidate>
+      <div class="dialog-head">
+        <h2 id="auth-dialog-title">Gateway access token</h2>
+        <button type="button" data-close-dialog="auth-dialog" class="btn btn-icon" aria-label="Close token dialog">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <p class="dialog-desc" id="auth-dialog-desc">Enter your LeanLLM gateway token (printed when starting <code>leanllm run</code>). Stored in this tab&rsquo;s <code>sessionStorage</code> only and never sent in URLs.</p>
+      <div class="field-group">
+        <label for="auth-token-input" class="control-label">Access token</label>
+        <input id="auth-token-input" type="password" autocomplete="off" spellcheck="false" required autofocus aria-invalid="false" data-error="auth-token-error" placeholder="Paste gateway token">
+        <span id="auth-token-error" class="auth-error-msg" hidden>Please enter a non-empty gateway token.</span>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="btn-clear-auth-token" class="btn btn-danger-quiet" hidden>Clear token</button>
+        <button type="button" data-close-dialog="auth-dialog" class="btn">Cancel</button>
+        <button type="submit" id="btn-save-auth-token" class="btn btn-primary">Save token</button>
       </div>
     </form>
   </dialog>
