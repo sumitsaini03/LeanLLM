@@ -1,102 +1,93 @@
-# LeanLLM-6GB
+# LeanLLM v0.1.0
 
-Unified local inference telemetry bridge, OpenAI-compatible pass-through proxy, and dual-mode dashboards tuned for consumer 4–8 GB VRAM GPUs (reference machine: NVIDIA GeForce RTX 3050 6 GB Laptop GPU, ~23.7 GiB system RAM).
+One local gateway, CLI, and truthful telemetry layer for running local LLMs on constrained GPUs.
 
-## Components
+- **Managed mode (`leanllm run`):** starts and supervises `llama-server` (`llama.cpp`), loads `configs/frozen_v010.json` by default, checks port availability, waits for `/health`, and stops only processes it started.
+- **Attach mode (`leanllm attach`):** sits in front of an existing `llama.cpp`, `Ollama`, or OpenAI-compatible endpoint (URL with or without trailing `/v1`).
 
-| Component | Path | Port | Purpose |
-| :--- | :--- | :--- | :--- |
-| Inference engine (`llama-server.exe`) | `./engine/` or WinGet PATH | `127.0.0.1:8080` | Local GGUF inference (`--jinja --metrics`) |
-| Optional Strata engine (`strata`) | PATH | `127.0.0.1:8095` | Alternate engine exposing `/v1/telemetry` |
-| Telemetry Bridge & Proxy | [server/telemetry_bridge.py](server/telemetry_bridge.py) | `127.0.0.1:8787` | FastAPI + uvicorn: live NVML/psutil metrics, engine scraper, SSE `/api/events`, OpenAI proxy `/v1/chat/completions`, CSV logger |
-| Maximalist 3-tab Dashboard (live) | [server/static/index.html](server/static/index.html) | `http://127.0.0.1:8787/` | Real-time 1 Hz polls + SSE `qagent` turn stream (`Cockpit`, `Eval & Diff`, `CLI & Import`) |
-| Minimalist Bento Dashboard (offline) | [index.html](index.html) | static file | Zero-build offline VRAM headroom calculator & benchmark sheet (`DESIGN.md`, `PRODUCT.md`) |
-| Rust `qagent` harness | `../lean llm/` | `127.0.0.1:7860` | Defaults to `http://127.0.0.1:8787` (`QAGENT_MODEL_URL`, `LEANLLM_API_BASE`, or `OPENAI_BASE_URL`) |
+Both modes share one server, one config format, and one live dashboard at `/` (bundled as package data — fonts, CSS, and JS work outside the repo with zero external CDNs).
 
-## Verified Hardware Baseline
-
-From [docs/hardware_baseline.txt](docs/hardware_baseline.txt):
-
-| Metric | Value |
-| :--- | :--- |
-| GPU | `NVIDIA GeForce RTX 3050 6GB Laptop GPU` (`compute_cap` `8.6`, driver `621.40`) |
-| VRAM | `6,144 MiB` total / `5,112 MiB` free at baseline capture (`1,032 MiB` OS/display reserve) |
-| System RAM | `25,439,199,232` bytes (~`23.7 GiB`) |
-
-## Prerequisites & Notes
-
-- **Installed `llama-server.exe`:** WinGet `0.7.0-dev (build 11748, commit 3bb63cbcb)` currently reports `Vulkan0` only (`--list-devices`). For CUDA Tensor Core execution, place a CUDA build at `engine/llama-server.exe`.
-- **Model weights:** No `.gguf` shards are committed or currently present in `models/`. Note that `C:` has limited free space; store ~35 GB `AD-IQ4_XS` 2-shard weights on `D:` and pass `MODEL_PATH`.
-- **Python environment:** Create `.venv` and install [server/requirements.txt](server/requirements.txt) (`fastapi`, `uvicorn`, `httpx`, `nvidia-ml-py`, `psutil`, `pytest`).
-
-## Split-Screen Startup
-
-### 1. Start the engine + telemetry bridge (Git Bash)
+## Quick Start
 
 ```bash
-# With weights placed on D:\ (matched -ctk and -ctv invariant enforced):
-MODEL_PATH="D:/models/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf" \
-LORA_PATH="D:/models/qwen4-uncensored/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf" \
-KV_TYPE=q8_0 CTX=32768 UBATCH=1024 \
-bash scripts/start_all.sh
+# Install from GitHub tag
+pipx install git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.0
+
+# Or editable local install for development
+pip install -e ".[dev,gpu]"
 ```
 
-Verified `llama-server.exe` invariants:
-- `-ngl 99 --cpu-moe -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on -fa on -np 1 --jinja --metrics`
-- `-ctk` and `-ctv` must always match (`f16`/`f16`, `q8_0`/`q8_0`, or `q4_0`/`q4_0`).
-
-Open `http://127.0.0.1:8787` in the left pane (dashboard). If no model is loaded yet, the bridge still runs with live `pynvml` GPU/RAM readings and shows `ENGINE OFFLINE`.
-
-### 2. Start `qagent` in the right pane
+### Commands
 
 ```bash
-cd "../lean llm"
-LEANLLM_API_BASE="http://127.0.0.1:8787/v1" cargo run --release -- --ctx 32768
+# 1. Inspect engine, VRAM, RAM, ports, and context size
+leanllm doctor --backend llamacpp --engine-port 8080 --api-key-file <key-outside-repo>
+
+# 2. Managed mode (loads configs/frozen_v010.json when present)
+leanllm run --model <path-to-gguf> --api-key-file <key-outside-repo>
+
+# 3. Attach mode (llama.cpp, Ollama, or OpenAI-compatible server; trailing /v1 allowed)
+leanllm attach --backend llamacpp --url <llamacpp-base-url> --api-key-file <key-outside-repo>
+leanllm attach --backend ollama   --url <ollama-base-url>
+leanllm attach --backend openai   --url <openai-base-url>
 ```
 
-Every `qagent` request through `http://127.0.0.1:8787/v1/chat/completions` streams live into the dashboard console via `GET /api/events` and appends verified TTFT, TPOT, prefill tok/s, decode tok/s, tool-call count, VRAM, and RAM snapshots to `benchmarks/results.csv`.
+Local machine paths (`engine_exe`, `model_path`, `lora_path`, `api_key_file`) belong in an uncommitted `configs/local.json` (gitignored). Tuning/sampling keys in `local.json` are ignored with a warning; implicit `local.json` LoRA drift against a frozen profile fails hard unless overridden explicitly with `--lora`.
 
-## Running Tests
+On first loopback start, LeanLLM generates a CSPRNG gateway token once, stores it in `~/.leanllm/gateway.token` with current-user-only permissions (POSIX `0600`/`0700`, Windows SID `icacls`), prints it once with the base URL, and reuses it on later runs.
+
+## Truthful Metrics by Backend
+
+Missing metrics always display `N/A` with an explicit reason; estimated counts are labelled clearly.
+
+| Metric | `llama.cpp` | `Ollama` | OpenAI-compatible |
+|---|---|---|---|
+| TTFT, ITL, total time (at gateway) | yes (first content/reasoning/tool delta) | yes | yes |
+| Token counts | `/apply-template` + `/tokenize` (real `messages`+`tools`) | `usage` / duration counts | only if `usage` returned (estimated otherwise) |
+| Context limit discovery | `/props` (`default_generation_settings.n_ctx`) | `/api/ps` `context_length` (fallback `/api/show` with actual model name) | `N/A` / `unknown` unless overridden |
+| Prefill & decode speed | `timings` | duration fields on `/api/*` routes | `N/A` |
+| Cached prompt tokens | `cache_n` | `prompt_eval_cached_count` (`/api/*`) | only if reported |
+| GPU, RAM, commit headroom | local engine only | local engine only | local engine only |
+
+### Ollama Context Length Note
+
+Ollama often defaults to a **4K (`4096`) context window**. LeanLLM reads the active `context_length` from `/api/ps` (never querying model name `"default"`, never assuming `4096` when unreported). To raise it, start Ollama with `OLLAMA_CONTEXT_LENGTH=32768` or set `PARAMETER num_ctx 32768` in a Modelfile. Native `/api/chat` and `/api/generate` stream NDJSON by default when `"stream"` is omitted.
+
+## Security Model
+
+- Binds `127.0.0.1:8787` by default; refuses non-loopback binds unless an explicit token is supplied via `LEANLLM_GATEWAY_TOKEN` or `--gateway-token` (required on every route when non-loopback).
+- On loopback, read-only dashboard/metrics `GET` routes may be open; `/v1/*` and all state-changing `POST` routes / mutating WebSocket commands require the gateway token (`401` without it).
+- Unauthenticated `GET /health` and `GET /props` never attach the upstream engine API key outbound and never expose secrets or raw exception tracebacks.
+- Ollama native pass-through (`/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`) adds no credentials and is restricted to loopback client IPs (`403` otherwise; `404` on non-Ollama backends).
+- Validates `Host` and `Origin` headers (`403` on mismatch; no wildcard `*` CORS).
+- Prompt and reply contents are redacted from logs, SSE, and WebSocket events by default.
+- Engine API keys are loaded strictly via `--api-key-file` outside the repository.
+
+## Tested Versions, Frozen Profile & Known Limits
+
+Proven on: **Windows**, RTX 3050 6 GB, Ryzen 5 7235HS, 24 GB RAM, `llama.cpp b13604` (`eab7ba7ff`), `Ollama 0.40.2` (`smollm2:135m`), Python `3.14.6`.
+
+Frozen profile (`configs/frozen_v010.json`, `config_hash: 41b7651d5e712be3`): `-cram 0`, `--reasoning-preserve`, `--reasoning-budget 256` (`code_max_tokens: 1280`), `--top-k 20`, `lora_enabled: true`.
+
+| Area | Status | Notes |
+|---|---|---|
+| Journeys J1, J2, J3, J5 | Verified live | `leanllm run` + `llama.cpp b13604`, `attach llamacpp`, `attach ollama 0.40.2` (OpenAI + default NDJSON), live dashboard HTTP/fonts/REST/WS |
+| Journey J4 (`attach openai`) | Local stub verified / live remote `UNTESTED` | Verified against local OpenAI/vLLM stubs (with & without `/v1`, split tool calls, `429 Retry-After`); no live remote vLLM/Kaggle endpoint supplied |
+| T5 (`-cms 2048`) | `UNTESTED` | Not triggered (`0` `cache_n` drops, max continuing `prompt_n = 2,471` across 24 W4 tuning runs) |
+| G2 Backends | `PASS` (live remote `UNTESTED`) | Dropped-tool negative control `FAIL` |
+| G3 Overhead | `PASS` | Fake P95 `5.604 ms` (`+50 ms` neg ctrl `69.565 ms` `FAIL`); live decode parity `18.52` vs `17.66 t/s` (`4.87%` ≤ 5%) |
+| G5 Long Session (60 turns) | `PASS` | `27,449` final prompt tokens, `5,554` output tokens, `0` errors, `0%` truncation, TTFT P50 `2.93 s` / P95 `6.91 s`, tools `6/6 (100%)`, coding `3/4` vs `3/4` direct; 59-turn neg ctrl `INCOMPLETE` |
+| G6 Overflow | `PASS` | Real `>32K` prompt (`56,134` tokens + `256` reserved) rejected `400 context_limit_exceeded` (`reached_engine: false`); opt-in compaction `200` (`31,669` tokens, `PIN_G6=OMEGA-900` preserved); guard-off neg ctrl `FAIL` |
+| G7 Soak | `PASS` | 10-min pilot (`764.5 s`, `3` cycles, drift `+8.03%`), kill-engine neg ctrl (`503 engine_alive: false` → `FAIL`), 2-hour soak (`7,371.0 s`, `31` cycles, `530` turns, decode drift `-0.61%`, commit headroom min `3.41 GB`, `7/7` pilot sensors present, `0` crashes/leftovers) |
+| Peak VRAM during 2h soak | Known limit | Peaked at **`5,757.2 MiB`** (0 OOM/crashes, under 6,144 MiB hardware limit, above the 5,600 MiB tuning target margin) |
+| Git history hygiene | Known note | `0` real secrets and `0` non-noreply emails across history; 6 pre-fix personal-path references in historic commits `63618fc` and `84ee873` were removed from `HEAD` |
+
+## Development & Tests
 
 ```bash
-# Python bridge & proxy tests
-.venv/Scripts/python.exe -m pytest server/tests/ -v
-
-# Rust qagent tests (sibling directory)
-cd "../lean llm" && cargo test
+pytest server/tests/ scripts/tests/ leanllm/tests/ -v
 ```
 
-## Measured Benchmarks (`benchmarks/results.csv` & `benchmarks/eval_runs.jsonl`)
+## License
 
-All runs captured live through `http://127.0.0.1:8787/v1/chat/completions` (`67` rows in `benchmarks/results.csv`, `9` full suites in `benchmarks/eval_runs.jsonl`, RTX 3050 6 GB Laptop GPU `sm_86`, ~`23.7 GiB` DDR5 RAM, `32K` context).
-
-### `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`AD-IQ4_XS`, `33.00 GiB`, `32K` ctx)
-
-- **`llama.cpp CUDA0 b13604`:** `-ngl 99 --cpu-moe -ot per_layer_token_embd=CPU --load-mode mmap --lazy-mode on -fa on -np 1 -ub 1024 --lora Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf --jinja --metrics`
-- **`Strata strata-q4-lite 0.1.89` (CUDA 13):** `trunk40-AD-IQ4_XS.gguf` + `AD-IQ3_S-00002-of-00002.gguf` (`Q4_0` PLE table, because `strata-q4-lite 0.1.89` rejects `AD-IQ4_XS` v6's `Q4_1` PLE shard 2) + `strata-pack` (`iq_pack.py --compat-bf16`, AVX-2) + `--spec 4 --prefill 1024 --vram-reserve-mib 1032` (no separate MTP drafter pack).
-
-| Engine / Config | KV | Short Dec (t/s) | 1K Prefill (t/s) | Codegen Dec (t/s) | Warm TTFT (ms) | VRAM Peak (MiB) | NVMe R Peak (MB/s) | PCIe RX Peak (MB/s) | Eval Score |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `llama.cpp CUDA0` | `f16` | **`12.54`** | `194.21` | **`16.76`** *(1K: `17.98`)* | **`1,517.1`** | `4,702` | `1,248.3` | `13,210.4` | **`5/5`** |
-| `llama.cpp CUDA0` | `q4_0` | `11.98` | `181.09` | `15.99` *(1K: `16.04`)* | `1,707.6` | **`4,144`** | `1,377.1` | `9,988.9` | **`5/5`** |
-| `llama.cpp CUDA0` | `q8_0` | `10.70` | `139.08` | `15.42` *(1K: `13.98`)* | `4,396.1` | `4,330` | `1,356.4` | `9,527.1` | **`5/5`** |
-| `Strata q4-lite` (`direct`) | `int8` | `6.20` | **`288.10`** | `6.50` | `3,374.4` | `5,770` | `6,483.9` | `14,689.3` | **`5/5`** |
-| `Strata q4-lite` (`mmap`) | `q4_0` | `6.20` | `—` | `6.20` | `8,318.4` | `5,671` | `5,754.5`* | `3,343.3` | **`5/5`** |
-
-*\*Note: One `kpi_codegen_256` sample in `strata-mmap-q4` recorded a `37,191 MB/s` burst counter delta; `5,754.5 MB/s` reflects the sustained `kpi_short_128` peak. `kpi_prefill_1k` in `strata-mmap-q4` returned `TTFT=2,011.8 ms` without `usage`/`timings` fields.*
-
-Key verified takeaways on **6 GB VRAM / 24 GB RAM**:
-- **Every `Qwen4-35B-A3B` config scored `5/5` (`25/25`)** on deterministic coding & structured tool-call evals (`tool_write_file`, `tool_shell_cmd`, `code_merge_intervals`, strict raw JSON `json_schema_strict`, `code_bugfix_binary_search`).
-- **Best overall daily driver: `llama.cpp CUDA0 b13604` with `-ctk f16 -ctv f16` (or `q4_0` for maximum VRAM headroom):** `Qwen4-35B-A3B` has only 10 attention layers (3:1 hybrid MoE), so even **`f16` @ `32K`** fits comfortably at **`4,702 / 6,144 MiB`** (`1,442 MiB` free) and delivers **`16.76–17.98 t/s` decode** (**`2.6–2.9×` faster than `Strata` without MTP** on this machine) with **`1,517 ms`** warm TTFT and **`8 s`** load time.
-- **Strata `strata-q4-lite` wins 1K prefill (`288.1 t/s`, `+48%` over `llama.cpp f16`):** Without an MTP drafter pack, Strata ran at `100%` GPU util, `5,671–5,770 MiB` VRAM, and heavy `5.7–6.5 GB/s` NVMe reads (`6.1–6.5 t/s` decode). Also, `strata-glimmer` (`v0.2.38`) targets `muse-glimmer` only, and `strata-q4-lite 0.1.89` rejects `AD-IQ4_XS` v6's `Q4_1` PLE shard 2 (solved here by pairing with `AD-IQ3_S`'s `Q4_0` shard 2).
-
-### `unsloth/Qwen3-0.6B-GGUF` (`Q4_K_M`, `378.3 MiB`, `32K` ctx)
-
-| Engine / Backend | KV (`-ctk`/`-ctv`) | Short Decode (t/s) | 1K Prefill (t/s) | Codegen Decode (t/s) | Min TTFT (ms) | VRAM Peak (MiB) | Eval Score |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
-| `llama.cpp` `CUDA0` (`b13604`) | `q8_0` | `166.85` | `8,517.75` | **`216.23`** | `129.8` | `3,297` | **`4/5`** |
-| `llama.cpp` `CUDA0` (`b13604`) | `f16` | `191.43` | **`9,425.51`** | `213.17` | `187.3` | `4,932` | **`4/5`** |
-| `llama.cpp` `CUDA0` (`b13604`) | `q4_0` | `185.58` | `8,321.33` | `213.45` | **`77.7`** | **`2,452`** | **`0/5`** *(gibberish collapse)* |
-| `llama.cpp` `Vulkan0` (`b11748`) | `q8_0` | `142.00` | `146.63` | `115.39` | `208.7` | `3,153` | **`4/5`** |
-
-Key takeaways: **`CUDA0 b13604` is `1.87×` faster on codegen decode and `58×` faster on 1K prefill** than WinGet `Vulkan0 b11748`, and **`q4_0` KV collapses `Qwen3-0.6B` to `0/5`** (while holding `5/5` on `Qwen4-35B-A3B`). Always validate KV quantization per model family with real evals.
+Licensed under the [Apache License, Version 2.0](LICENSE).

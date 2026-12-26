@@ -15,31 +15,40 @@
     'AD-IQ2_XS': 'fastest'
   };
 
+  /* Quant profiles anchored to measured RTX 3050 6 GB AD-IQ4_XS runs;
+     other quants are scaled estimates until measured directly. */
   const QUANT_PROFILES = {
-    'AD-IQ4_XS': { diskGb: 35.4, ramGb: 13.8, gpuBaseMb: 2180, decodeMult: 1.00, prefillMult: 1.00 },
-    'AD-IQ3_S':  { diskGb: 29.8, ramGb: 11.4, gpuBaseMb: 1960, decodeMult: 0.86, prefillMult: 0.82 },
-    'AD-Q4_K_M': { diskGb: 39.2, ramGb: 16.2, gpuBaseMb: 2420, decodeMult: 0.94, prefillMult: 0.96 },
-    'AD-IQ2_XS': { diskGb: 23.1, ramGb: 9.2,  gpuBaseMb: 1720, decodeMult: 1.12, prefillMult: 1.08 }
+    'AD-IQ4_XS': { diskGb: 35.4, ramGb: 18.2, gpuBaseMb: 1920, decodeMult: 1.00, prefillMult: 1.00 },
+    'AD-IQ3_S':  { diskGb: 29.8, ramGb: 15.8, gpuBaseMb: 1740, decodeMult: 0.90, prefillMult: 0.88 },
+    'AD-Q4_K_M': { diskGb: 39.2, ramGb: 19.4, gpuBaseMb: 2180, decodeMult: 0.94, prefillMult: 0.96 },
+    'AD-IQ2_XS': { diskGb: 23.1, ramGb: 13.0, gpuBaseMb: 1540, decodeMult: 1.12, prefillMult: 1.08 }
   };
 
+  /* Calibrated to measured RTX 3050 6 GB Qwen4-35B-A3B AD-IQ4_XS runs:
+     - llama.cpp b13604 (benchmarks/runs/20261222T152634Z-p2-base-ub512-cmoe-t4.json:
+       9.71 tok/s decode, 120.45 tok/s prefill, 3,979 MiB peak, 23.49 GiB RAM;
+       20261222T150713Z-p2-ub-2048.json: 11.30 tok/s decode, 188.73 tok/s prefill,
+       4,698 MiB peak, 23.61 GiB RAM)
+     - Strata CUDA + PLE (benchmarks/eval_runs.jsonl rows 7-8:
+       6.1-6.5 tok/s decode, 288.1 tok/s 1K prefill, 5,441-5,770 MiB peak, 23.44 GiB RAM) */
   const ENGINE_PROFILES = {
     llama_cpp: {
       id: 'llama_cpp',
       name: 'llama.cpp CUDA',
       port: 8080,
-      baseDecodeTps: 42.5,
-      basePrefillTps: 310.0,
-      pleLatencyMs: 0.85,
-      vramOverheadMb: 420
+      baseDecodeTps: 10.3,
+      basePrefillTps: 118.0,
+      overheadMs: 51,
+      vramOverheadMb: 350
     },
     strata: {
       id: 'strata',
       name: 'Strata CUDA + PLE',
       port: 8095,
-      baseDecodeTps: 54.0,
-      basePrefillTps: 275.0,
-      pleLatencyMs: 0.25,
-      vramOverheadMb: 340
+      baseDecodeTps: 6.7,
+      basePrefillTps: 300.0,
+      overheadMs: 15,
+      vramOverheadMb: 1850
     }
   };
 
@@ -53,16 +62,17 @@
       supportsRepairLora: true,
       isCustom: false,
       kvKbPerTokF16: 25.0,
-      specSummary: 'Active profile: 35B total / 3.8B active MoE, 10 attention layers (3:1 hybrid). Uses lazy mmap streaming so disk size can exceed host RAM.',
+      specSummary: 'Active profile: 35B total / 3.8B active MoE, 10 attention layers (3:1 hybrid). AD-IQ4_XS is calibrated to measured RTX 3050 6 GB runs (llama.cpp b13604 & Strata); other quants are scaled estimates.',
       quants: QUANT_PROFILES
     }
   ];
 
+  /* Calibrated baseline estimates at ctx=32768, -ub 512 (never loaded by default; explicit opt-in via Load sample estimates) */
   const DEFAULT_SAMPLE_RUNS = [
-    { id: 'smp-1', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'f16', ctx: 8192, decode: 43.4, prefill: 335.0, ttft: 433, vram: 4417, sourceType: 'sample', sourceLabel: 'Sample', note: '' },
-    { id: 'smp-2', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 40.0, prefill: 335.0, ttft: 433, vram: 4697, sourceType: 'sample', sourceLabel: 'Sample', note: '' },
-    { id: 'smp-3', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q4_0', ctx: 65536, decode: 36.8, prefill: 335.0, ttft: 433, vram: 4857, sourceType: 'sample', sourceLabel: 'Sample', note: '' },
-    { id: 'smp-4', engine: 'Strata CUDA + PLE', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 50.8, prefill: 297.0, ttft: 446, vram: 4617, sourceType: 'sample', sourceLabel: 'Sample', note: '' }
+    { id: 'smp-1', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'f16', ctx: 32768, decode: 10.2, prefill: 118.0, ttft: 1136, vram: 4582, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (-ub 512), not a measured run' },
+    { id: 'smp-2', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 9.9, prefill: 118.0, ttft: 1136, vram: 4262, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (-ub 512), not a measured run' },
+    { id: 'smp-3', engine: 'llama.cpp CUDA', quant: 'AD-IQ4_XS', kv: 'q4_0', ctx: 32768, decode: 9.7, prefill: 118.0, ttft: 1136, vram: 4102, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (-ub 512), not a measured run' },
+    { id: 'smp-4', engine: 'Strata CUDA + PLE', quant: 'AD-IQ4_XS', kv: 'q8_0', ctx: 32768, decode: 6.1, prefill: 285.0, ttft: 464, vram: 5667, sourceType: 'sample', sourceLabel: 'Sample', note: 'Calibrated model estimate (Strata direct), not a measured run' }
   ];
 
   const STORAGE_KEY_RUNS = 'leanllm-runs-v1';
@@ -100,7 +110,7 @@
     modelId: initialModelId,
     engine: savedCfg.engine === 'strata' ? 'strata' : 'llama_cpp',
     quant: Object.hasOwn(QUANT_PROFILES, savedCfg.quant) ? savedCfg.quant : 'AD-IQ4_XS',
-    kvType: Object.hasOwn(KV_MULT, savedCfg.kvType) ? savedCfg.kvType : 'q8_0',
+    kvType: Object.hasOwn(KV_MULT, savedCfg.kvType) ? savedCfg.kvType : 'q4_0',
     ctxSize: CTX_STEPS.includes(savedCfg.ctxSize) ? savedCfg.ctxSize : 32768,
     vramCapMb: [4096, 6144, 8192].includes(savedCfg.vramCapMb) ? savedCfg.vramCapMb : 6144,
     repairLora: typeof savedCfg.repairLora === 'boolean' ? savedCfg.repairLora : true,
@@ -108,14 +118,14 @@
     temp: Number.isFinite(savedCfg.temp) ? savedCfg.temp : 1.0,
     topP: Number.isFinite(savedCfg.topP) ? savedCfg.topP : 0.95,
     topK: Number.isFinite(savedCfg.topK) ? savedCfg.topK : 20,
-    ubatch: Number.isFinite(savedCfg.ubatch) ? savedCfg.ubatch : 1024,
+    ubatch: Number.isFinite(savedCfg.ubatch) ? savedCfg.ubatch : 2048,
     presencePenalty: Number.isFinite(savedCfg.presencePenalty) ? savedCfg.presencePenalty : 0.0,
     shellMode: savedCfg.shellMode === 'bash' ? 'bash' : 'ps',
     chartMetric: 'decode',
-    runFilter: 'all',
+    runFilter: 'measured',
     sortCol: 3,
     sortDir: 'descending',
-    runs: Array.isArray(storedRuns) ? storedRuns : DEFAULT_SAMPLE_RUNS.map((r) => ({ ...r }))
+    runs: Array.isArray(storedRuns) ? storedRuns : []
   };
 
   function persistConfig() {
@@ -176,7 +186,6 @@
 
     const toast = document.createElement('div');
     toast.className = 'toast-item' + (tone === 'error' ? ' toast-error' : '');
-    toast.setAttribute('popover', 'manual');
 
     const textSpan = document.createElement('span');
     textSpan.textContent = message;
@@ -216,7 +225,11 @@
     toast.append(textSpan, actions);
     region.appendChild(toast);
 
-    try { toast.showPopover?.(); } catch { /* fallback remains in fixed region */ }
+    try {
+      if (typeof region.showPopover === 'function' && !region.matches?.(':popover-open')) {
+        region.showPopover();
+      }
+    } catch { /* fallback remains in fixed region */ }
 
     const announcement = typeof onUndo === 'function' ? `${message} Actions available` : message;
     if (typeof document.ariaNotify === 'function') {
@@ -240,8 +253,11 @@
   }
 
   function dismissToast(toast) {
-    try { toast.hidePopover?.(); } catch { /* ignore */ }
+    const region = toast.parentElement;
     toast.remove();
+    if (region && region.id === 'toast-region' && region.children.length === 0) {
+      try { region.hidePopover?.(); } catch { /* ignore */ }
+    }
   }
 
   /* -------------------- CALCULATION ENGINE -------------------- */
@@ -249,10 +265,11 @@
     const eng = ENGINE_PROFILES[engineId] || ENGINE_PROFILES.llama_cpp;
     const q = (model.quants && model.quants[quantName]) || model.quants[Object.keys(model.quants)[0]] || QUANT_PROFILES['AD-IQ4_XS'];
     const kvKbPerTok = model.kvKbPerTokF16 * KV_MULT[kvType];
+    const effectiveUb = engineId === 'strata' ? 512 : state.ubatch;
     const kvMb = Math.round((ctxSize * kvKbPerTok) / 1024);
-    const computeBufMb = Math.round(320 + (state.ubatch / 2048) * 340);
+    const computeBufMb = Math.round(160 + (effectiveUb / 2048) * 900);
     const osMb = BASELINE_OS_RESERVE_MB;
-    const loraMb = model.supportsRepairLora && state.repairLora ? 95 : 0;
+    const loraMb = engineId === 'llama_cpp' && model.supportsRepairLora && state.repairLora ? 95 : 0;
     const gpuWeightsMb = Math.round(q.gpuBaseMb + eng.vramOverheadMb + loraMb);
     const totalVramMb = gpuWeightsMb + kvMb + computeBufMb + osMb;
     const freeMb = state.vramCapMb - totalVramMb;
@@ -262,20 +279,22 @@
       ? 'oom'
       : (totalVramMb > safeCeilingMb ? 'tight' : 'safe');
 
-    const kvSpeedFactor = kvType === 'f16' ? 1.02 : (kvType === 'q8_0' ? 0.98 : 0.94);
+    const kvSpeedFactor = kvType === 'f16' ? 1.03 : (kvType === 'q8_0' ? 1.00 : 0.98);
     const ctxPenalty = ctxSize >= 65536 ? 0.92 : (ctxSize >= 32768 ? 0.96 : 1.0);
-    const oomPenalty = status === 'oom' ? 0.28 : (status === 'tight' ? 0.85 : 1.0);
+    const oomPenalty = status === 'oom' ? 0.28 : (status === 'tight' ? 0.95 : 1.0);
+    const ubDecodeFactor = engineId === 'strata' ? 1.0 : (0.94 + 0.06 * (effectiveUb / 512));
+    const ubPrefillFactor = engineId === 'strata' ? 1.0 : (0.81 + 0.19 * (effectiveUb / 512));
 
     const baseDecode = model.baseDecodeTps || eng.baseDecodeTps;
     const basePrefill = model.basePrefillTps || eng.basePrefillTps;
-    const engDecodeRatio = model.baseDecodeTps ? (engineId === 'strata' ? 1.18 : 1.0) : 1.0;
-    const engPrefillRatio = model.basePrefillTps ? (engineId === 'strata' ? 0.90 : 1.0) : 1.0;
+    const engDecodeRatio = model.baseDecodeTps ? (engineId === 'strata' ? 0.64 : 1.0) : 1.0;
+    const engPrefillRatio = model.basePrefillTps ? (engineId === 'strata' ? 1.55 : 1.0) : 1.0;
 
-    const decodeTps = Math.max(2.0, +(baseDecode * engDecodeRatio * q.decodeMult * kvSpeedFactor * ctxPenalty * oomPenalty).toFixed(1));
-    const prefillTps = Math.max(20.0, +(basePrefill * engPrefillRatio * q.prefillMult * (state.ubatch >= 1024 ? 1.08 : 0.94) * oomPenalty).toFixed(1));
-    const ttftMs = Math.round((128000 / Math.max(prefillTps, 1)) + (eng.pleLatencyMs * 60));
+    const decodeTps = Math.max(2.0, +(baseDecode * engDecodeRatio * q.decodeMult * kvSpeedFactor * ctxPenalty * ubDecodeFactor * oomPenalty).toFixed(1));
+    const prefillTps = Math.max(20.0, +(basePrefill * engPrefillRatio * q.prefillMult * ubPrefillFactor * oomPenalty).toFixed(1));
+    const ttftMs = Math.round((128000 / Math.max(prefillTps, 1)) + eng.overheadMs);
     const tpotMs = +(1000 / Math.max(decodeTps, 0.1)).toFixed(1);
-    const ramGb = +(q.ramGb + 4.8 + (ctxSize >= 65536 ? 1.2 : 0.4)).toFixed(1);
+    const ramGb = +(q.ramGb + 4.8 + (ctxSize >= 65536 ? 1.2 : (ctxSize >= 32768 ? 0.4 : 0.0))).toFixed(1);
 
     return {
       gpuWeightsMb,
@@ -290,7 +309,7 @@
       ttftMs,
       tpotMs,
       ramGb,
-      pleMs: eng.pleLatencyMs
+      overheadMs: eng.overheadMs
     };
   }
 
@@ -416,7 +435,7 @@
     s1.textContent = 'Est.';
     const s2 = document.createElement('strong');
     s2.textContent = 'Sample';
-    el.append(s1, document.createTextNode(' or '), s2, document.createTextNode(' are modeled until real runs are imported.'));
+    el.append(s1, document.createTextNode(' or '), s2, document.createTextNode(' are calibrated estimates (cold page-cache prefill can dip ~20–30%).'));
   }
 
   function renderHeroAndBudget() {
@@ -426,7 +445,7 @@
 
     renderQuantSubtitles(model);
 
-    const profileKind = model.isCustom ? 'Custom profile' : 'Sample profile';
+    const profileKind = model.isCustom ? 'Custom profile' : 'Calibrated profile';
     const envLabel = cap === 6144 ? 'RTX 3050 6 GB baseline' : `${Math.round(cap / 1024)} GB modeled envelope`;
     $('hero-model-meta').textContent = `${model.repo} \u00b7 ${profileKind} \u00b7 ${envLabel}`;
 
@@ -536,9 +555,13 @@
     $('kpi-decode').textContent = m.decodeTps.toFixed(1);
     $('kpi-tpot').textContent = `TPOT ${m.tpotMs.toFixed(1)}\u00A0ms/tok`;
     $('kpi-prefill').textContent = m.prefillTps.toFixed(0);
-    $('kpi-prefill-note').textContent = cap === 6144 ? 'Tensor Cores (sm_86)' : `Envelope ${Math.round(cap / 1024)}\u00A0GB`;
+    $('kpi-prefill-note').textContent = cap === 6144
+      ? (state.engine === 'strata' ? 'Strata direct/mmap (sm_86)' : 'llama.cpp b13604 (sm_86)')
+      : `Envelope ${Math.round(cap / 1024)}\u00A0GB`;
     $('kpi-ttft').textContent = fmtInt(m.ttftMs);
-    $('kpi-ple').textContent = state.engine === 'strata' ? `PLE mmap ${m.pleMs}\u00A0ms` : `Standard mmap ${m.pleMs}\u00A0ms`;
+    $('kpi-ple').textContent = state.engine === 'strata'
+      ? `Cold 128-tok (overhead ~${m.overheadMs}\u00A0ms)`
+      : `Cold 128-tok (-ub ${state.ubatch})`;
 
     const ramValEl = $('kpi-ram');
     ramValEl.textContent = m.ramGb.toFixed(1);
@@ -684,9 +707,13 @@ hf download ${model.repo}${cont}
 
     const measuredCount = state.runs.filter((r) => r.sourceType === 'measured' || r.sourceType === 'partial').length;
     const sampleCount = state.runs.length - measuredCount;
-    $('runs-summary').textContent = state.runs.length === 0
-      ? 'No runs recorded yet'
-      : `${measuredCount} measured, ${sampleCount} sample estimate${sampleCount === 1 ? '' : 's'}`;
+    if (state.runs.length === 0) {
+      $('runs-summary').textContent = 'No measured runs recorded yet';
+    } else if (state.runFilter === 'measured' && sampleCount > 0) {
+      $('runs-summary').textContent = `${measuredCount} measured (${sampleCount} sample estimate${sampleCount === 1 ? '' : 's'} hidden)`;
+    } else {
+      $('runs-summary').textContent = `${measuredCount} measured, ${sampleCount} sample estimate${sampleCount === 1 ? '' : 's'}`;
+    }
 
     const hasRuns = state.runs.length > 0;
     $('btn-export-csv').disabled = !hasRuns;
@@ -696,16 +723,26 @@ hf download ${model.repo}${cont}
     if (list.length === 0) {
       wrapper.hidden = true;
       empty.hidden = false;
+      const restoreBtn = $('btn-empty-restore');
       if (!hasRuns) {
-        $('empty-title').textContent = 'No benchmark runs stored yet';
-        $('empty-desc').innerHTML = 'Import a <code>llama-server</code> timings JSON, Prometheus <code>/metrics</code> snippet, or CSV file to track real measurements on this GPU.';
-        $('btn-empty-restore').hidden = false;
+        $('empty-title').textContent = 'No measured benchmark runs yet';
+        $('empty-desc').innerHTML = 'Import a <code>llama-server</code> timings JSON, Prometheus <code>/metrics</code> snippet, or CSV file, or load 4 calibrated sample estimates (labeled <code>Sample</code>).';
+        restoreBtn.textContent = 'Load sample estimates';
+        restoreBtn.hidden = false;
+      } else if (state.runFilter === 'measured') {
+        $('empty-title').textContent = 'No measured runs yet';
+        $('empty-desc').textContent = `${sampleCount} sample estimate${sampleCount === 1 ? ' is' : 's are'} hidden by default. Import a real run, or opt in to inspect calibrated sample baselines.`;
+        restoreBtn.textContent = 'Show sample estimates';
+        restoreBtn.hidden = false;
+      } else if (state.runFilter === 'sample') {
+        $('empty-title').textContent = 'No sample estimates loaded';
+        $('empty-desc').textContent = 'Load the 4 calibrated sample estimates, or switch to Measured to inspect imported runs.';
+        restoreBtn.textContent = 'Load sample estimates';
+        restoreBtn.hidden = false;
       } else {
         $('empty-title').textContent = `No ${state.runFilter} runs match this filter`;
-        $('empty-desc').textContent = state.runFilter === 'measured'
-          ? 'Switch to All to view sample baseline estimates, or import a real benchmark run.'
-          : 'Switch to All to inspect your measured runs.';
-        $('btn-empty-restore').hidden = true;
+        $('empty-desc').textContent = 'Switch to Measured or All to inspect available runs.';
+        restoreBtn.hidden = true;
       }
       return;
     }
@@ -1086,11 +1123,15 @@ hf download ${model.repo}${cont}
   /* -------------------- DIALOG LIGHT-DISMISS FALLBACK -------------------- */
   function addDialogFallback(dialog) {
     if ('closedBy' in HTMLDialogElement.prototype) return;
-    dialog.addEventListener('click', (event) => {
-      if (event.target !== dialog) return;
+    const outside = (event) => {
       const rect = dialog.getBoundingClientRect();
-      const inside = rect.top <= event.clientY && event.clientY <= rect.top + rect.height && rect.left <= event.clientX && event.clientX <= rect.left + rect.width;
-      if (!inside) dialog.close();
+      return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+    };
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (event) => { pressedOutside = outside(event); });
+    dialog.addEventListener('pointerup', (event) => {
+      if (pressedOutside && outside(event)) dialog.close();
+      pressedOutside = false;
     });
   }
 
@@ -1233,11 +1274,11 @@ hf download ${model.repo}${cont}
       });
     });
 
-    /* Engine switch syncs Launch Command tab & telemetry bridge */
+    /* Engine switch syncs Launch Command tab & telemetry bridge (only if WS authenticated) */
     $('engine-switch').addEventListener('change', (e) => {
       state.engine = e.target.value;
       syncCommandTabToEngine(state.engine);
-      sendWs({ cmd: 'set_engine', engine: state.engine });
+      if (wsAuthed) sendWs({ cmd: 'set_engine', engine: state.engine });
       persistConfig();
       refreshAll();
     });
@@ -1334,7 +1375,7 @@ hf download ${model.repo}${cont}
     $('btn-reset-config').addEventListener('click', () => {
       state.engine = 'llama_cpp';
       state.quant = 'AD-IQ4_XS';
-      state.kvType = 'q8_0';
+      state.kvType = 'q4_0';
       state.ctxSize = 32768;
       state.vramCapMb = 6144;
       state.repairLora = true;
@@ -1342,12 +1383,12 @@ hf download ${model.repo}${cont}
       state.temp = 1.0;
       state.topP = 0.95;
       state.topK = 20;
-      state.ubatch = 1024;
+      state.ubatch = 2048;
       state.presencePenalty = 0.0;
       applyHydratedControls();
       persistConfig();
       refreshAll();
-      showToast('Configuration reset to defaults');
+      showToast('Configuration reset to P2 calibrated defaults (-ub 2048, q4_0 KV)');
     });
 
     /* Comparison metric button group (aria-pressed) */
@@ -1445,18 +1486,31 @@ hf download ${model.repo}${cont}
       executeClearAllRuns();
     });
 
-    /* Restore sample estimates */
+    /* Restore / show sample estimates (explicit opt-in; switches filter to All) */
     const restoreSamples = () => {
       const measuredOnly = state.runs.filter((r) => r.sourceType === 'measured' || r.sourceType === 'partial');
       state.runs = [...measuredOnly, ...DEFAULT_SAMPLE_RUNS.map((r) => ({ ...r }))];
       state.runFilter = 'all';
-      document.querySelector('input[name="run-filter"][value="all"]').checked = true;
+      const allRadio = document.querySelector('input[name="run-filter"][value="all"]');
+      if (allRadio) allRadio.checked = true;
       saveJsonStorage(STORAGE_KEY_RUNS, state.runs);
       renderRunsTable();
-      showToast('Restored 4 sample baseline estimates');
+      showToast('Loaded 4 calibrated sample estimates (shown under All)');
+    };
+    const showOrRestoreSamples = () => {
+      const hasSamples = state.runs.some((r) => r.sourceType === 'sample');
+      if (hasSamples && state.runFilter === 'measured') {
+        state.runFilter = 'all';
+        const allRadio = document.querySelector('input[name="run-filter"][value="all"]');
+        if (allRadio) allRadio.checked = true;
+        renderRunsTable();
+        showToast('Showing sample estimates under All');
+        return;
+      }
+      restoreSamples();
     };
     $('btn-restore-samples').addEventListener('click', restoreSamples);
-    $('btn-empty-restore').addEventListener('click', restoreSamples);
+    $('btn-empty-restore').addEventListener('click', showOrRestoreSamples);
 
     /* Export CSV / JSON */
     $('btn-export-csv').addEventListener('click', () => {
@@ -1497,10 +1551,10 @@ hf download ${model.repo}${cont}
         quant: state.quant,
         kv: state.kvType,
         ctx: state.ctxSize,
-        predicted_per_second: 45.6,
-        prompt_per_second: 326.4,
-        ttft_ms: 392,
-        vram_mb: 4680
+        predicted_per_second: 11.3,
+        prompt_per_second: 188.7,
+        ttft_ms: 724,
+        vram_mb: 4698
       }, null, 2);
       $('import-textarea').focus();
     });
@@ -1535,6 +1589,11 @@ hf download ${model.repo}${cont}
       $('import-textarea').value = '';
       $('import-file').value = '';
       state.runs = [...result.runs, ...state.runs];
+      if (state.runFilter === 'sample') {
+        state.runFilter = 'measured';
+        const measRadio = document.querySelector('input[name="run-filter"][value="measured"]');
+        if (measRadio) measRadio.checked = true;
+      }
       saveJsonStorage(STORAGE_KEY_RUNS, state.runs);
       renderRunsTable();
       const suffix = result.defaultedCount > 0 ? ` (${result.defaultedCount} marked Partial)` : '';
@@ -1620,7 +1679,20 @@ hf download ${model.repo}${cont}
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
-  /* -------------------- LIVE WEBSOCKET TELEMETRY & QAGENT SYNC -------------------- */
+  /* -------------------- LIVE WEBSOCKET TELEMETRY & GATEWAY AUTH -------------------- */
+  const SESSION_KEY_TOKEN = 'leanllm-gateway-token';
+  let gatewayToken = '';
+  try { gatewayToken = sessionStorage.getItem(SESSION_KEY_TOKEN) || ''; } catch { gatewayToken = ''; }
+  let wsAuthed = false;
+  let pendingAuthRetry = null;
+  let authCancelledCb = null;
+  let authAwaitingAck = false;
+  let authSubmitBtnLabel = 'Save token';
+  let lastConfirmedSyncMode = 'auto';
+  let userSelectedSlo = null;
+  let userSelectedRate = null;
+  let kpiRequestSeq = 0;
+
   let ws = null;
   let wsBackoffMs = 500;
   let wsReconnectTimer = null;
@@ -1635,6 +1707,154 @@ hf download ${model.repo}${cont}
   let liveTurnEngine = '';
   let liveTurnStreaming = false;
   const domTextCache = Object.create(null);
+
+  function authHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (gatewayToken) {
+      headers.Authorization = `Bearer ${gatewayToken}`;
+    }
+    return headers;
+  }
+
+  function persistSessionToken(tok) {
+    gatewayToken = String(tok || '').trim();
+    try {
+      if (gatewayToken) sessionStorage.setItem(SESSION_KEY_TOKEN, gatewayToken);
+      else sessionStorage.removeItem(SESSION_KEY_TOKEN);
+    } catch { /* sessionStorage unavailable */ }
+    syncAuthButtonUI();
+  }
+
+  function syncAuthButtonUI() {
+    const btn = $('btn-open-auth');
+    const lbl = $('auth-btn-label');
+    const clearBtn = $('btn-clear-auth-token');
+    const hasTok = Boolean(gatewayToken);
+    if (btn) {
+      btn.classList.toggle('btn-token-set', hasTok);
+      btn.setAttribute('aria-label', hasTok ? 'Gateway access token configured (click to manage)' : 'Configure gateway access token');
+    }
+    if (lbl) lbl.textContent = hasTok ? 'Token set' : 'Token';
+    if (clearBtn) clearBtn.hidden = !hasTok;
+  }
+
+  function setAuthTokenError(message) {
+    const inp = $('auth-token-input');
+    const err = $('auth-token-error');
+    if (!inp || !err) return;
+    if (message) {
+      err.textContent = message;
+      err.hidden = false;
+      inp.setAttribute('aria-invalid', 'true');
+      inp.setAttribute('aria-describedby', 'auth-token-error');
+    } else {
+      err.hidden = true;
+      inp.setAttribute('aria-invalid', 'false');
+      inp.removeAttribute('aria-describedby');
+    }
+  }
+
+  function openAuthDialog(reason, { onAuthorized = null, onCancel = null } = {}) {
+    const dlg = $('auth-dialog');
+    if (!dlg) return;
+    pendingAuthRetry = onAuthorized;
+    authCancelledCb = onCancel;
+    const desc = $('auth-dialog-desc');
+    if (desc) {
+      desc.textContent = reason
+        ? `${reason} Stored in this tab's sessionStorage only and never sent in URLs.`
+        : "Enter your LeanLLM gateway token (printed when starting leanllm run). Stored in this tab's sessionStorage only and never sent in URLs.";
+    }
+    authSubmitBtnLabel = onAuthorized ? 'Save & retry' : 'Save token';
+    const saveBtn = $('btn-save-auth-token');
+    if (saveBtn) saveBtn.textContent = authSubmitBtnLabel;
+    syncAuthButtonUI();
+    setAuthTokenError('');
+    const inp = $('auth-token-input');
+    if (inp) inp.value = '';
+    if (!dlg.open) dlg.showModal();
+    inp?.focus();
+  }
+
+  function sendWsAuthIfConfigured() {
+    if (gatewayToken && ws && ws.readyState === WebSocket.OPEN) {
+      sendWs({ cmd: 'auth', token: gatewayToken });
+    }
+  }
+
+  function wireAuthDialog() {
+    const dlg = $('auth-dialog');
+    if (!dlg) return;
+    addDialogFallback(dlg);
+    syncAuthButtonUI();
+
+    const openBtn = $('btn-open-auth');
+    if (openBtn) {
+      openBtn.addEventListener('click', () => openAuthDialog(''));
+    }
+
+    const clearBtn = $('btn-clear-auth-token');
+    if (clearBtn) {
+      clearBtn.addEventListener('click', () => {
+        persistSessionToken('');
+        wsAuthed = false;
+        pendingAuthRetry = null;
+        authCancelledCb = null;
+        dlg.close('clear');
+        showToast('Cleared gateway access token from this session');
+      });
+    }
+
+    dlg.addEventListener('close', () => {
+      const rv = dlg.returnValue;
+      dlg.returnValue = '';
+      setAuthTokenError('');
+      if (rv !== 'saved') {
+        const cancelFn = authCancelledCb;
+        pendingAuthRetry = null;
+        authCancelledCb = null;
+        if (typeof cancelFn === 'function') cancelFn();
+      }
+    });
+
+    const inp = $('auth-token-input');
+    if (inp) {
+      inp.addEventListener('input', () => {
+        if (inp.getAttribute('aria-invalid') === 'true' && inp.value.trim()) {
+          setAuthTokenError('');
+        }
+      });
+    }
+
+    const form = $('auth-form');
+    if (form) {
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const val = (inp?.value || '').trim();
+        if (!val) {
+          setAuthTokenError('Please enter a non-empty gateway token.');
+          inp?.focus();
+          return;
+        }
+        persistSessionToken(val);
+        if (inp) inp.value = '';
+        wsAuthed = false;
+        authAwaitingAck = true;
+        sendWsAuthIfConfigured();
+        const retryFn = pendingAuthRetry;
+        pendingAuthRetry = null;
+        authCancelledCb = null;
+        dlg.close('saved');
+        if (typeof retryFn === 'function') {
+          retryFn();
+        } else {
+          showToast('Saved gateway access token for this session');
+          fetchScopedKpis();
+          loadRunsList();
+        }
+      });
+    }
+  }
 
   function setTextFast(id, val) {
     if (domTextCache[id] === val) return;
@@ -1688,13 +1908,13 @@ hf download ${model.repo}${cont}
     setLinkState(d.active_turns > 0 ? 'boost' : 'live', d.active_turns > 0 ? `qagent \u00b7 ${effHz} Hz` : `WS \u00b7 ${effHz} Hz`);
 
     const gpuStr = d.gpu_util_pct != null
-      ? `${d.gpu_util_pct}% / ${d.mem_ctrl_util_pct != null ? `${d.mem_ctrl_util_pct}%` : '\u2014'} \u00b7 ${d.gpu_temp_c != null ? `${Math.round(d.gpu_temp_c)}\u00b0C` : '\u2014'}`
-      : '\u2014';
+      ? `${d.gpu_util_pct}% / ${d.mem_ctrl_util_pct != null ? `${d.mem_ctrl_util_pct}%` : 'N/A'} \u00b7 ${d.gpu_temp_c != null ? `${Math.round(d.gpu_temp_c)}\u00b0C` : 'N/A'}`
+      : 'N/A';
     setTextFast('live-gpu-stat', gpuStr);
 
     const vramUsed = d.vram_used_mb;
-    const vramTot = d.vram_total_mb || 6144;
-    if (vramUsed != null) {
+    const vramTot = d.vram_total_mb;
+    if (vramUsed != null && vramTot != null && vramTot > 0) {
       const pct = Math.round((vramUsed / vramTot) * 100);
       setTextFast('live-vram-stat', `${fmtInt(vramUsed)} / ${fmtInt(vramTot)} MiB (${pct}%)`);
       const vEl = $('live-vram-stat');
@@ -1704,11 +1924,11 @@ hf download ${model.repo}${cont}
       }
       setTextFast(
         'hero-live-summary',
-        `NVML ${fmtInt(vramUsed)} / ${fmtInt(vramTot)} MiB (${pct}%) \u00b7 GPU ${d.gpu_util_pct ?? '\u2014'}% \u00b7 ${d.gpu_temp_c != null ? `${Math.round(d.gpu_temp_c)}\u00b0C` : '\u2014'}${d.gpu_power_w != null ? ` \u00b7 ${d.gpu_power_w.toFixed(1)} W` : ''}`
+        `NVML ${fmtInt(vramUsed)} / ${fmtInt(vramTot)} MiB (${pct}%) \u00b7 GPU ${d.gpu_util_pct ?? 'N/A'}% \u00b7 ${d.gpu_temp_c != null ? `${Math.round(d.gpu_temp_c)}\u00b0C` : 'N/A'}${d.gpu_power_w != null ? ` \u00b7 ${d.gpu_power_w.toFixed(1)} W` : ''}`
       );
     } else {
-      setTextFast('live-vram-stat', 'Unavailable');
-      setTextFast('hero-live-summary', 'GPU telemetry unavailable (showing host metrics)');
+      setTextFast('live-vram-stat', d.vram_display || 'N/A');
+      setTextFast('hero-live-summary', d.reason || 'GPU telemetry unavailable (showing host metrics)');
     }
 
     const pwrStr = d.gpu_power_w != null
@@ -1791,6 +2011,47 @@ hf download ${model.repo}${cont}
     setTextFast('live-turn-preview', liveTurnText || (liveTurnStreaming ? 'Waiting for first token…' : 'Completed'));
   }
 
+  let selectedRunId = '';
+  let cachedRunsList = [];
+
+  function fmtShortTime(iso) {
+    if (!iso) return '';
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return '';
+    return dt.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function applyOffloadPanel(off, taskSuccess) {
+    if (!off) return;
+    const badge = $('offload-status-badge');
+    if (badge) {
+      const online = Boolean(off.engine_online);
+      badge.textContent = online ? 'Live' : (off.vram_used_mb != null ? 'Host live' : 'N/A');
+      badge.classList.toggle('source-measured', online);
+      badge.classList.toggle('source-stale', !online && off.vram_used_mb != null);
+    }
+    setTextFast('off-ngl', off.gpu_layers != null ? String(off.gpu_layers) : 'N/A');
+    const moeTxt = off.n_cpu_moe != null
+      ? `${off.n_cpu_moe} layers on CPU`
+      : (off.cpu_moe ? 'All MoE on CPU' : 'N/A');
+    setTextFast('off-moe', moeTxt);
+    setTextFast('off-vram', off.vram_used_mb != null && off.vram_total_mb != null ? `${fmtInt(off.vram_used_mb)} / ${fmtInt(off.vram_total_mb)} MiB` : 'N/A');
+    setTextFast('off-ram', off.ram_used_gb != null && off.ram_total_gb != null ? `${Number(off.ram_used_gb).toFixed(2)} / ${Number(off.ram_total_gb).toFixed(1)} GiB` : 'N/A');
+    setTextFast('off-cpu', off.cpu_pct != null ? `${Math.round(Number(off.cpu_pct))}%` : 'N/A');
+    setTextFast('off-disk', off.disk_read_mbs != null ? `${Number(off.disk_read_mbs).toFixed(1)} MB/s` : 'N/A');
+    setTextFast('off-faults', off.hard_page_faults_s != null ? `${Number(off.hard_page_faults_s).toFixed(1)} /s` : 'N/A');
+    if (taskSuccess) {
+      const tp = taskSuccess.task_total > 0 ? `${taskSuccess.task_passed}/${taskSuccess.task_total} (${taskSuccess.task_success_pct}%)` : 'N/A';
+      const tl = taskSuccess.tool_total > 0 ? `${taskSuccess.tool_parsed}/${taskSuccess.tool_total} (${taskSuccess.tool_parsed_pct}%)` : 'N/A';
+      setTextFast('off-task-pass', tp);
+      setTextFast('off-tool-parse', tl);
+    }
+    const flagsTxt = off.flags_raw
+      ? `Flags: ${off.flags_raw}`
+      : (off.model ? `${off.model} ${off.quant || ''} ${off.kv ? `kv=${off.kv}` : ''} ${off.ubatch_size ? `-ub ${off.ubatch_size}` : ''} ${off.threads ? `-t ${off.threads}` : ''}`.trim() : 'No active engine flags reported yet.');
+    setTextFast('offload-flags', flagsTxt);
+  }
+
   function applyKpis(payload) {
     if (!payload || !payload.kpis) return;
     const map = payload.kpis;
@@ -1800,7 +2061,7 @@ hf download ${model.repo}${cont}
       p99_ttft_ms: (v) => fmtInt(v),
       p99_itl_ms: (v) => v.toFixed(1),
       queueing_delay_ms: (v) => v.toFixed(1),
-      effective_batch_size: (v) => String(Math.round(v)),
+      effective_batch_size: (v) => (Number.isInteger(v) ? String(v) : v.toFixed(2)),
       prefill_tps: (v) => v >= 100 ? fmtInt(v) : v.toFixed(1),
       decode_tps: (v) => v.toFixed(1),
       kv_cache_util_pct: (v) => v.toFixed(1),
@@ -1809,30 +2070,33 @@ hf download ${model.repo}${cont}
       spec_accept_pct: (v) => v.toFixed(1),
       mem_bw_util_pct: (v) => v.toFixed(1),
       arithmetic_intensity: (v) => v.toFixed(2),
-      interconnect_overhead: (v) => v.toFixed(2),
-      quant_accuracy_loss: (v) => (v > 0 ? `+${v.toFixed(0)}` : v.toFixed(0)),
-      cost_per_1m_tokens: (v) => v.toFixed(3),
+      pcie_utilization: (v) => v.toFixed(2),
+      quant_accuracy_loss: (v) => (v > 0 ? `+${v.toFixed(1)}` : v.toFixed(1)),
+      cost_per_1m_tokens: (v) => v.toFixed(4),
       tokens_per_joule: (v) => v.toFixed(3)
     };
-    const tagLabels = { live: 'Live', measured: 'Measured', est: 'Est.', na: 'N/A' };
+    const tagLabels = { live: 'Live', measured: 'Measured', estimated: 'Est.', est: 'Est.', stale: 'Stale', na: 'N/A' };
 
     for (const [key, item] of Object.entries(map)) {
       if (!item) continue;
       const valEl = document.querySelector(`[data-kpi-val="${key}"]`);
       const subEl = document.querySelector(`[data-kpi-sub="${key}"]`);
+      const metaEl = document.querySelector(`[data-kpi-meta="${key}"]`);
       const tagEl = document.querySelector(`[data-kpi-tag="${key}"]`);
       if (valEl) {
-        const hasNum = item.value !== null && item.value !== undefined && Number.isFinite(Number(item.value));
-        const nextText = hasNum ? (fmtMap[key] ? fmtMap[key](Number(item.value)) : String(item.value)) : '\u2014';
+        const rawVal = item.value;
+        const isMissing = rawVal === null || rawVal === undefined || rawVal === 'N/A' || item.tag === 'na' || !Number.isFinite(Number(rawVal));
+        const nextText = isMissing ? 'N/A' : (fmtMap[key] ? fmtMap[key](Number(rawVal)) : String(rawVal));
         if (valEl.textContent !== nextText) valEl.textContent = nextText;
+        valEl.title = isMissing && item.reason ? String(item.reason) : '';
         valEl.classList.remove('is-warn', 'is-danger');
-        if (hasNum) {
-          const n = Number(item.value);
+        if (!isMissing) {
+          const n = Number(rawVal);
           if (key === 'slo_attainment') {
             if (n < 50) valEl.classList.add('is-danger');
             else if (n < 80) valEl.classList.add('is-warn');
           } else if (key === 'quant_accuracy_loss') {
-            if (n <= -20) valEl.classList.add('is-danger');
+            if (n <= -10) valEl.classList.add('is-danger');
             else if (n < 0) valEl.classList.add('is-warn');
           } else if (key === 'kv_cache_util_pct') {
             if (n >= 96) valEl.classList.add('is-danger');
@@ -1849,31 +2113,223 @@ hf download ${model.repo}${cont}
           subEl.title = sText;
         }
       }
+      if (metaEl) {
+        const nTxt = Number.isFinite(item.n) ? `n=${item.n}` : '';
+        const tTxt = fmtShortTime(item.timestamp);
+        const lowConf = item.low_confidence_p99 && item.n > 0 ? ' \u00b7 low conf.' : '';
+        const mText = [nTxt, tTxt].filter(Boolean).join(' \u00b7 ') + lowConf;
+        if (metaEl.textContent !== mText) {
+          metaEl.textContent = mText || 'n=0';
+          metaEl.title = item.reason ? `${item.reason}` : mText;
+        }
+      }
       if (tagEl) {
         const t = item.tag || 'na';
         const label = tagLabels[t] || 'N/A';
         if (tagEl.textContent !== label) tagEl.textContent = label;
-        tagEl.classList.remove('source-measured', 'source-partial');
+        tagEl.classList.remove('source-measured', 'source-partial', 'source-stale');
         if (t === 'live' || t === 'measured') tagEl.classList.add('source-measured');
-        else if (t === 'est') tagEl.classList.add('source-partial');
+        else if (t === 'estimated' || t === 'est') tagEl.classList.add('source-partial');
+        else if (t === 'stale') tagEl.classList.add('source-stale');
       }
     }
 
-    if (payload.slo_profile) {
+    applyOffloadPanel(payload.offload, payload.task_success);
+
+    /* Forward-compatible P13 SLO breakdown & P11 CPU power status notes */
+    const sloBreak = payload.slo_breakdown || (map.slo_attainment && map.slo_attainment.slo_breakdown) || null;
+    if (sloBreak && typeof sloBreak === 'object') {
+      const ttftFail = Number(sloBreak.slo_fail_ttft ?? sloBreak.fail_ttft ?? sloBreak.fail_ttft_only ?? 0);
+      const itlFail = Number(sloBreak.slo_fail_itl ?? sloBreak.fail_itl ?? sloBreak.fail_itl_only ?? 0);
+      const bothFail = Number(sloBreak.slo_fail_both ?? sloBreak.fail_both ?? 0);
+      const missFail = Number(sloBreak.slo_fail_missing ?? sloBreak.fail_missing ?? 0);
+      const parts = [];
+      if (ttftFail > 0) parts.push(`TTFT ${ttftFail}`);
+      if (itlFail > 0) parts.push(`ITL ${itlFail}`);
+      if (bothFail > 0) parts.push(`both ${bothFail}`);
+      if (missFail > 0) parts.push(`missing ${missFail}`);
+      if (parts.length) {
+        const sloMeta = document.querySelector('[data-kpi-meta="slo_attainment"]');
+        if (sloMeta) sloMeta.title = `SLO failures: ${parts.join(', ')}`;
+        const sloSub = document.querySelector('[data-kpi-sub="slo_attainment"]');
+        if (sloSub && !sloSub.textContent.includes('fail:')) {
+          sloSub.title = `${sloSub.textContent} · fail: ${parts.join(', ')}`;
+        }
+      }
+    }
+    if (payload.cpu_power_status === 'blocked') {
+      const reason = payload.cpu_power_reason ? `CPU power unavailable: ${payload.cpu_power_reason}` : 'CPU power unavailable without admin/driver';
+      for (const k of ['cost_per_1m_tokens', 'tokens_per_joule']) {
+        const metaEl = document.querySelector(`[data-kpi-meta="${k}"]`);
+        if (metaEl) metaEl.title = `GPU only · ${reason}`;
+      }
+    }
+
+    if (payload.slo_profile && !userSelectedSlo) {
       const r = document.querySelector(`input[name="slo-profile"][value="${payload.slo_profile}"]`);
       if (r && !r.checked) r.checked = true;
     }
-    if (Number.isFinite(payload.cost_per_kwh)) {
+    if (Number.isFinite(payload.cost_per_kwh) && userSelectedRate === null) {
       const inp = $('inp-kwh-rate');
       if (inp && document.activeElement !== inp) inp.value = Number(payload.cost_per_kwh).toFixed(2);
     }
-    const metaEl = $('kpi-matrix-meta');
-    if (metaEl) {
-      const n = payload.sample_runs || 0;
-      const engState = payload.engine_online ? 'engine online' : 'engine offline (showing last measured + live host)';
-      const txt = `18 live, measured & roofline metrics \u00b7 ${n} recorded turn${n === 1 ? '' : 's'} \u00b7 ${engState}`;
-      if (metaEl.textContent !== txt) metaEl.textContent = txt;
+    const hdrMeta = $('kpi-matrix-meta');
+    if (hdrMeta) {
+      const scope = payload.scope || {};
+      const excl = scope.excluded_rows > 0 ? ` (${scope.excluded_rows} other-config rows excluded)` : '';
+      const engState = payload.engine_online ? 'engine online' : 'engine offline';
+      const ctxInfo = payload.context_limit != null ? ` \u00b7 ctx ${fmtInt(payload.context_limit)}` : (payload.context_limit_display === 'N/A' ? ' \u00b7 ctx N/A' : '');
+      const txt = `Scope: ${scope.label || 'auto'}${excl} \u00b7 ${payload.sample_runs || 0} turn${payload.sample_runs === 1 ? '' : 's'} \u00b7 ${engState}${ctxInfo}`;
+      if (hdrMeta.textContent !== txt) hdrMeta.textContent = txt;
     }
+  }
+
+  function fetchScopedKpis(extraParams = '') {
+    const qs = new URLSearchParams(extraParams);
+    if (selectedRunId) qs.set('run_id', selectedRunId);
+    if (userSelectedSlo && !qs.has('slo')) qs.set('slo', userSelectedSlo);
+    if (userSelectedRate !== null && !qs.has('rate')) qs.set('rate', String(userSelectedRate));
+    const qStr = qs.toString();
+    const seq = ++kpiRequestSeq;
+    setTextFast('kpi-matrix-meta', 'Loading KPIs\u2026');
+    fetch(`/api/kpis${qStr ? `?${qStr}` : ''}`, { headers: authHeaders() })
+      .then(async (r) => {
+        if (seq !== kpiRequestSeq) return;
+        if (r.status === 401) {
+          setTextFast('kpi-matrix-meta', 'Gateway access token required to load KPIs.');
+          openAuthDialog('Authentication required to read KPIs.', { onAuthorized: () => fetchScopedKpis(extraParams) });
+          return;
+        }
+        if (!r.ok) {
+          setTextFast('kpi-matrix-meta', `Could not load KPIs (HTTP ${r.status}).`);
+          return;
+        }
+        const p = await r.json();
+        if (seq === kpiRequestSeq && p) applyKpis(p);
+      })
+      .catch(() => {
+        if (seq !== kpiRequestSeq) return;
+        setTextFast('kpi-matrix-meta', 'Could not reach gateway for KPIs.');
+      });
+  }
+
+  function renderRunSelectors(runs) {
+    cachedRunsList = Array.isArray(runs) ? runs : [];
+    const scopeSel = $('run-scope-select');
+    const selA = $('cmp-run-a');
+    const selB = $('cmp-run-b');
+
+    if (scopeSel) {
+      const prev = selectedRunId;
+      scopeSel.innerHTML = '<option value="">Auto (latest config)</option>';
+      for (const r of cachedRunsList) {
+        const opt = document.createElement('option');
+        opt.value = r.run_id;
+        opt.textContent = `${r.label || r.run_id} (${r.n_turns || 0}t)`;
+        if (r.run_id === prev) opt.selected = true;
+        scopeSel.appendChild(opt);
+      }
+    }
+
+    if (selA && selB) {
+      const prevA = selA.value;
+      const prevB = selB.value;
+      selA.innerHTML = '';
+      selB.innerHTML = '';
+      if (cachedRunsList.length < 2) {
+        const oa = document.createElement('option');
+        oa.value = '';
+        oa.textContent = 'No runs available';
+        selA.appendChild(oa);
+        selB.appendChild(oa.cloneNode(true));
+        selA.disabled = true;
+        selB.disabled = true;
+        $('compare-empty').hidden = false;
+        $('compare-table-wrap').hidden = true;
+        $('compare-error').hidden = true;
+        return;
+      }
+      selA.disabled = false;
+      selB.disabled = false;
+      for (const r of cachedRunsList) {
+        const label = `${r.label || r.run_id} \u00b7 ${r.n_turns || 0}t`;
+        const oa = document.createElement('option');
+        oa.value = r.run_id;
+        oa.textContent = label;
+        const ob = oa.cloneNode(true);
+        selA.appendChild(oa);
+        selB.appendChild(ob);
+      }
+      selA.value = cachedRunsList.some((r) => r.run_id === prevA) ? prevA : cachedRunsList[1].run_id;
+      selB.value = cachedRunsList.some((r) => r.run_id === prevB) ? prevB : cachedRunsList[0].run_id;
+      loadRunComparison();
+    }
+  }
+
+  function loadRunsList() {
+    setTextFast('compare-status-meta', 'Loading saved runs\u2026');
+    fetch('/api/runs', { headers: authHeaders() })
+      .then(async (r) => {
+        if (r.status === 401) {
+          setTextFast('compare-status-meta', 'Gateway access token required to load saved runs.');
+          return;
+        }
+        if (!r.ok) {
+          setTextFast('compare-status-meta', `Could not load saved runs (HTTP ${r.status}).`);
+          return;
+        }
+        const d = await r.json();
+        setTextFast('compare-status-meta', 'Side-by-side before, after & % change across saved fingerprints');
+        if (d && Array.isArray(d.runs)) renderRunSelectors(d.runs);
+      })
+      .catch(() => {
+        setTextFast('compare-status-meta', 'Gateway unreachable (showing standalone comparison empty state).');
+      });
+  }
+
+  function loadRunComparison() {
+    const selA = $('cmp-run-a');
+    const selB = $('cmp-run-b');
+    if (!selA || !selB || !selA.value || !selB.value) return;
+    $('compare-error').hidden = true;
+    fetch(`/api/compare?a=${encodeURIComponent(selA.value)}&b=${encodeURIComponent(selB.value)}`, { headers: authHeaders() })
+      .then(async (r) => {
+        if (r.status === 401) {
+          openAuthDialog('Authentication required to compare runs.', { onAuthorized: loadRunComparison });
+          throw new Error('Authentication required (HTTP 401)');
+        }
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((cmp) => {
+        $('compare-empty').hidden = true;
+        $('compare-table-wrap').hidden = false;
+        const fpA = cmp.before_fp || {};
+        const fpB = cmp.after_fp || {};
+        const fpLine = `Before: ${fpA.model || '?'} ${fpA.quant || ''} kv=${fpA.kv || '?'} · After: ${fpB.model || '?'} ${fpB.quant || ''} kv=${fpB.kv || '?'}`;
+        setTextFast('compare-fp-summary', fpLine);
+        const tbody = $('compare-tbody');
+        tbody.innerHTML = '';
+        for (const m of cmp.metrics || []) {
+          const tr = document.createElement('tr');
+          const bStr = m.before != null ? `${m.before} ${m.unit}` : '\u2014';
+          const aStr = m.after != null ? `${m.after} ${m.unit}` : '\u2014';
+          let cStr = '\u2014';
+          let cCls = '';
+          if (m.pct_change != null) {
+            cStr = `${m.pct_change > 0 ? '+' : ''}${m.pct_change}%`;
+            if (m.improved === true) cCls = 'delta-good';
+            else if (m.improved === false) cCls = 'delta-bad';
+          }
+          tr.innerHTML = `<th scope="row">${escapeHtml(m.label)}</th><td class="num-col mono tabular">${escapeHtml(bStr)}</td><td class="num-col mono tabular">${escapeHtml(aStr)}</td><td class="num-col mono tabular ${cCls}">${escapeHtml(cStr)}</td>`;
+          tbody.appendChild(tr);
+        }
+      })
+      .catch((err) => {
+        $('compare-table-wrap').hidden = true;
+        $('compare-error-detail').textContent = String(err.message || err);
+        $('compare-error').hidden = false;
+      });
   }
 
   function wireKpiTooltipsAndControls() {
@@ -1922,13 +2378,24 @@ hf download ${model.repo}${cont}
 
     document.querySelectorAll('input[name="slo-profile"]').forEach((el) => {
       el.addEventListener('change', () => {
-        sendWs({ cmd: 'set_slo', slo: el.value });
-        fetch(`/api/kpis?slo=${encodeURIComponent(el.value)}`)
-          .then((r) => (r.ok ? r.json() : null))
-          .then((p) => p && applyKpis(p))
-          .catch(() => {});
+        userSelectedSlo = el.value;
+        if (wsAuthed) sendWs({ cmd: 'set_slo', slo: el.value });
+        fetchScopedKpis(`slo=${encodeURIComponent(el.value)}`);
       });
     });
+
+    const scopeSel = $('run-scope-select');
+    if (scopeSel) {
+      scopeSel.addEventListener('change', () => {
+        selectedRunId = scopeSel.value;
+        fetchScopedKpis();
+      });
+    }
+
+    const cmpA = $('cmp-run-a');
+    const cmpB = $('cmp-run-b');
+    if (cmpA) cmpA.addEventListener('change', loadRunComparison);
+    if (cmpB) cmpB.addEventListener('change', loadRunComparison);
 
     const rateInp = $('inp-kwh-rate');
     if (rateInp) {
@@ -1936,13 +2403,11 @@ hf download ${model.repo}${cont}
       rateInp.addEventListener('input', () => {
         const v = Number(rateInp.value);
         if (!Number.isFinite(v) || v < 0 || v > 5) return;
+        userSelectedRate = v;
         clearTimeout(rateTimer);
         rateTimer = setTimeout(() => {
-          sendWs({ cmd: 'set_rate', rate: v });
-          fetch(`/api/kpis?rate=${encodeURIComponent(v)}`)
-            .then((r) => (r.ok ? r.json() : null))
-            .then((p) => p && applyKpis(p))
-            .catch(() => {});
+          if (wsAuthed) sendWs({ cmd: 'set_rate', rate: v });
+          fetchScopedKpis(`rate=${encodeURIComponent(v)}`);
         }, 180);
       });
     }
@@ -1955,13 +2420,33 @@ hf download ${model.repo}${cont}
     if (msg.type === 'hw' && msg.data) {
       queueHwFrame(msg.data);
     } else if (msg.type === 'kpis' && msg.data) {
-      applyKpis(msg.data);
+      if (!selectedRunId && !userSelectedSlo && userSelectedRate === null) applyKpis(msg.data);
+    } else if (msg.type === 'auth_ok') {
+      wsAuthed = true;
+      if (authAwaitingAck) {
+        authAwaitingAck = false;
+        showToast('WebSocket authenticated');
+      }
+    } else if (msg.type === 'sync_rate' && msg.data && msg.data.mode) {
+      wsSyncMode = String(msg.data.mode);
+      lastConfirmedSyncMode = wsSyncMode;
+      const rad = document.querySelector(`input[name="sync-hz"][value="${wsSyncMode}"]`);
+      if (rad) rad.checked = true;
+    } else if (msg.type === 'error') {
+      if (msg.code === 'unauthorized') {
+        wsAuthed = false;
+        authAwaitingAck = false;
+        showToast(msg.message || 'Gateway token required for this action', { tone: 'error' });
+      } else if (msg.message) {
+        showToast(String(msg.message), { tone: 'error' });
+      }
     } else if (msg.type === 'init') {
       if (msg.hw) queueHwFrame(msg.hw);
       if (msg.engine) applyLiveEngine(msg.engine);
       if (msg.kpis) applyKpis(msg.kpis);
       if (msg.sync && msg.sync.mode) {
         wsSyncMode = String(msg.sync.mode);
+        lastConfirmedSyncMode = wsSyncMode;
         const rad = document.querySelector(`input[name="sync-hz"][value="${wsSyncMode}"]`);
         if (rad) rad.checked = true;
       }
@@ -2022,9 +2507,8 @@ hf download ${model.repo}${cont}
       wsPingTimer = setInterval(() => {
         if (!document.hidden) sendWs({ cmd: 'ping', t: performance.now() });
       }, 1000);
-      sendWs({ cmd: 'set_hz', mode: wsSyncMode });
-      sendWs({ cmd: 'set_engine', engine: state.engine });
-      fetch('/api/recent_runs?limit=50')
+      sendWsAuthIfConfigured();
+      fetch('/api/recent_runs?limit=50', { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : null))
         .then((payload) => {
           if (payload && Array.isArray(payload.runs) && payload.runs.length) {
@@ -2032,9 +2516,11 @@ hf download ${model.repo}${cont}
           }
         })
         .catch(() => { /* bridge standalone */ });
+      loadRunsList();
     });
     ws.addEventListener('message', handleWsMessage);
     ws.addEventListener('close', () => {
+      wsAuthed = false;
       clearInterval(wsPingTimer);
       wsPingTimer = null;
       setLinkState('offline', 'Offline');
@@ -2047,16 +2533,57 @@ hf download ${model.repo}${cont}
     });
   }
 
+  function revertSyncRadio() {
+    wsSyncMode = lastConfirmedSyncMode;
+    const rad = document.querySelector(`input[name="sync-hz"][value="${lastConfirmedSyncMode}"]`);
+    if (rad) rad.checked = true;
+  }
+
+  function submitSyncRate(mode) {
+    fetch('/api/sync_rate', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ mode })
+    })
+      .then(async (r) => {
+        if (r.status === 401) {
+          revertSyncRadio();
+          openAuthDialog('Gateway access token required to change telemetry cadence.', {
+            onAuthorized: () => submitSyncRate(mode),
+            onCancel: () => {
+              revertSyncRadio();
+              showToast('Telemetry cadence unchanged (token required)', { tone: 'error' });
+            }
+          });
+          return;
+        }
+        if (!r.ok) {
+          let detail = `HTTP ${r.status}`;
+          try {
+            const errJson = await r.json();
+            if (errJson && errJson.detail) detail = String(errJson.detail);
+          } catch { /* ignore */ }
+          revertSyncRadio();
+          showToast(`Failed to set cadence: ${detail}`, { tone: 'error' });
+          return;
+        }
+        const info = await r.json();
+        lastConfirmedSyncMode = String(info.mode || mode);
+        wsSyncMode = lastConfirmedSyncMode;
+        const rad = document.querySelector(`input[name="sync-hz"][value="${wsSyncMode}"]`);
+        if (rad) rad.checked = true;
+        showToast(`Telemetry cadence set to ${wsSyncMode === 'auto' ? 'Auto' : `${wsSyncMode} Hz`}`);
+      })
+      .catch(() => {
+        revertSyncRadio();
+        showToast('Could not reach gateway to update cadence', { tone: 'error' });
+      });
+  }
+
   function wireLiveTelemetryControls() {
     document.querySelectorAll('input[name="sync-hz"]').forEach((el) => {
       el.addEventListener('change', () => {
-        wsSyncMode = el.value;
-        sendWs({ cmd: 'set_hz', mode: wsSyncMode });
-        fetch('/api/sync_rate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: wsSyncMode })
-        }).catch(() => {});
+        submitSyncRate(el.value);
       });
     });
 
@@ -2094,6 +2621,7 @@ hf download ${model.repo}${cont}
     applyHydratedControls();
     bindEvents();
     refreshAll();
+    wireAuthDialog();
     wireKpiTooltipsAndControls();
     wireLiveTelemetryControls();
     connectTelemetryWs();
