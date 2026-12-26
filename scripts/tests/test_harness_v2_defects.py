@@ -1018,3 +1018,130 @@ def test_w5_g2_ollama_live_loopback_socket() -> None:
         "v1_chat_200": True,
         "native_api_chat_200": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# W5-G5-TOOLHIST: live session history preserves structured tool_calls + warmup uses target
+# ---------------------------------------------------------------------------
+
+
+def test_w5_g5_live_history_commits_tool_calls_and_warmup_uses_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from scripts import bench_runner as br
+
+    seen_urls: list[str] = []
+    seen_auths: list[str | None] = []
+    turn_11_messages: list[dict[str, Any]] = []
+    chat_call_idx = 0
+
+    def fake_send(self: httpx.Client, request: httpx.Request, *args: Any, **kwargs: Any) -> httpx.Response:
+        nonlocal chat_call_idx
+        req = request
+        seen_urls.append(str(req.url))
+        seen_auths.append(req.headers.get("authorization"))
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"ok": True, "config_hash": "0123456789abcdef"}, request=req)
+        if req.url.path == "/props":
+            return httpx.Response(200, json={"default_generation_settings": {"n_ctx": 32768}, "total_slots": 1}, request=req)
+        if req.url.path == "/api/runs/start":
+            return httpx.Response(200, json={"run_id": "20261225T000000Z-w5-test"}, request=req)
+        if req.url.path.endswith("/grade"):
+            return httpx.Response(200, json={"ok": True}, request=req)
+        if req.url.path.endswith("/finish"):
+            return httpx.Response(200, json={"run_id": "20261225T000000Z-w5-test", "status": "finished", "summary": {}}, request=req)
+        if req.url.path == "/v1/chat/completions":
+            body = json.loads(req.content)
+            chat_call_idx += 1
+            # Call 1 is warmup; call 11 is turn 10 (tool turn); call 12 is turn 11
+            if chat_call_idx == 11:
+                events = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_t10", "type": "function", "function": {"name": "search_logs", "arguments": '{"pattern":"turn_10","min_severity":"INFO","max_results":10}'}}]}}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 2000, "completion_tokens": 18}},
+                ]
+            else:
+                if chat_call_idx == 12:
+                    turn_11_messages.extend(body.get("messages") or [])
+                events = [
+                    {"choices": [{"index": 0, "delta": {"content": "OK"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 2000, "completion_tokens": 4}},
+                ]
+            sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+            return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"}, request=req)
+        return httpx.Response(404, request=req)
+
+    monkeypatch.setattr(httpx.Client, "send", fake_send)
+    monkeypatch.setenv("LEANLLM_GATEWAY_TOKEN", "gw-tok-w5")
+
+    args = br.build_arg_parser().parse_args([
+        "--bridge-url", "http://127.0.0.1:8787",
+        "--label", "w5-toolhist",
+        "--suite", "long_session",
+        "--turns", "11",
+        "--warmup", "1",
+        "--session-history-mode", "live",
+        "--out-json", str(tmp_path / "out.json"),
+    ])
+    br.run_benchmark(args)
+
+    # 1. Warmup (first /v1/chat/completions) MUST hit gateway :8787 with gateway bearer token (NOT :8080 unauth!)
+    chat_hits = [(u, a) for u, a in zip(seen_urls, seen_auths) if u.endswith("/v1/chat/completions")]
+    assert chat_hits[0] == ("http://127.0.0.1:8787/v1/chat/completions", "Bearer gw-tok-w5")
+
+    # 2. Turn 11 history MUST contain real assistant tool_calls + matching role=tool message,
+    #    and MUST NOT contain fake plain-text "Called search_logs for turn_10."
+    assert all("Called search_logs for turn_10." not in str(m.get("content") or "") for m in turn_11_messages)
+    asst_tc = [m for m in turn_11_messages if m.get("role") == "assistant" and m.get("tool_calls")]
+    tool_res = [m for m in turn_11_messages if m.get("role") == "tool" and m.get("tool_call_id") == "call_t10"]
+    assert len(asst_tc) == 1
+    assert asst_tc[0]["tool_calls"][0]["function"]["name"] == "search_logs"
+    assert len(tool_res) == 1
+
+
+def test_w5_g5_maybe_compact_never_orphans_tool_at_min_keep_boundary() -> None:
+    from scripts import bench_tasks as bt
+
+    def _assert_no_orphan_tools(history: list[dict[str, Any]]) -> None:
+        if history:
+            assert history[0].get("role") != "tool", f"orphaned tool at history[0]: {history[0]}"
+        seen_tc_ids: set[str] = set()
+        for msg in history:
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    if tc.get("id"):
+                        seen_tc_ids.add(str(tc["id"]))
+            elif msg.get("role") == "tool":
+                assert str(msg.get("tool_call_id")) in seen_tc_ids, f"orphaned tool msg: {msg}"
+
+    # Case 1: tool pair straddles min_keep boundary (len=5, keep_recent=3 -> len-min_keep == 2)
+    # Tail exceeds target_tok=max(512, ...) so the primary loop actually pops user+assistant(tool_calls).
+    mgr1 = bt.SessionContextManager(
+        system_prompt="sys",
+        compact_at_tokens=800,
+        compact_strategy="drop_oldest",
+        keep_recent_messages=3,
+    )
+    mgr1.commit_tool_turn(
+        {"role": "user", "content": "call tool " + ("x" * 1600)},
+        [{"id": "tc_1", "type": "function", "function": {"name": "search_logs", "arguments": '{"q":"a"}'}}],
+        '{"ok": true}',
+        turn_idx=1,
+    )
+    mgr1.commit_turn({"role": "user", "content": "follow up " + ("f" * 1600)}, "done")
+    # len(mgr1.history) == 5: [user, assistant(tool_calls), tool, user, assistant]
+    assert len(mgr1.history) == 5
+    mgr1.maybe_compact({"role": "user", "content": "next"}, turn_idx=3)
+    _assert_no_orphan_tools(mgr1.history)
+
+    # Case 2: safety fallback loop pops user+assistant(tool_calls) leaving [tool, user] at len==2
+    mgr2 = bt.SessionContextManager(
+        system_prompt="sys",
+        compact_at_tokens=200,
+        compact_strategy="drop_oldest",
+        keep_recent_messages=10,
+    )
+    mgr2.history = [
+        {"role": "assistant", "content": "huge " + ("y" * 2000), "tool_calls": [{"id": "tc_2", "type": "function", "function": {"name": "search_logs", "arguments": '{"q":"b"}'}}]},
+        {"role": "tool", "tool_call_id": "tc_2", "content": '{"matches": ["ok"]}'},
+        {"role": "user", "content": "tail"},
+    ]
+    # Fallback pops assistant(tool_calls) -> len==2: [tool, user]; drain MUST remove orphaned tool too.
+    mgr2.maybe_compact({"role": "user", "content": "final"}, turn_idx=3)
+    _assert_no_orphan_tools(mgr2.history)

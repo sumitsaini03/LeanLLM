@@ -809,8 +809,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     n_turns = _resolve_turns(args)
     bridge = args.bridge_url.rstrip("/")
-    direct_base = args.engine_direct_url.rstrip("/") if args.engine_direct_url else bridge
-    warmup_url = f"{direct_base}/v1/chat/completions"
+    explicit_direct = (args.engine_direct_url or "").strip().rstrip("/")
+    direct_base = explicit_direct if explicit_direct else bridge
+    direct_baseline = bool(getattr(args, "direct_baseline", False))
+    target_base = direct_base if direct_baseline else bridge
+    warmup_url = f"{explicit_direct}/v1/chat/completions" if explicit_direct else f"{target_base}/v1/chat/completions"
     stream_mode = not args.no_stream
     enable_retry = not args.disable_retry
 
@@ -861,10 +864,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         eng_key = load_engine_key_file(args.engine_key_file, repo_root=REPO_ROOT)
         engine_auth_hdrs = {"Authorization": f"Bearer {eng_key}"}
 
-    direct_baseline = bool(getattr(args, "direct_baseline", False))
-    target_base = direct_base if direct_baseline else bridge
     target_auth_hdrs = engine_auth_hdrs if direct_baseline else base_auth_hdrs
-    warmup_auth_hdrs = engine_auth_hdrs if (args.engine_direct_url and args.engine_direct_url.rstrip("/") != bridge) else base_auth_hdrs
+    if explicit_direct and explicit_direct != bridge:
+        warmup_auth_hdrs = engine_auth_hdrs if engine_auth_hdrs else base_auth_hdrs
+    else:
+        warmup_auth_hdrs = target_auth_hdrs
 
     with httpx.Client(timeout=args.timeout) as client:
         # 1. Warm-up turns (STRICTLY excluded from run record!)
@@ -1088,8 +1092,19 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 harness_turns.append(turn_rec)
 
                 if mgr is not None:
-                    if args.session_history_mode == "live" and final_res["text"].strip():
-                        mgr.commit_turn(case["user_msg"], final_res["text"].strip()[:256])
+                    if args.session_history_mode == "live":
+                        if final_res.get("tool_calls"):
+                            mgr.commit_tool_turn(
+                                case["user_msg"],
+                                final_res["tool_calls"],
+                                '{"matches": ["status=ok"]}',
+                                assistant_content=final_res["text"].strip()[:256],
+                                turn_idx=idx,
+                            )
+                        elif final_res["text"].strip():
+                            mgr.commit_turn(case["user_msg"], final_res["text"].strip()[:256])
+                        else:
+                            mgr.commit_turn(case["user_msg"], case["deterministic_reply"])
                     else:
                         mgr.commit_turn(case["user_msg"], case["deterministic_reply"])
 
@@ -1180,7 +1195,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="LeanLLM-6GB benchmark runner v2 (P7/P9/P10/P14)")
     p.add_argument("--bridge-url", default="http://127.0.0.1:8787")
-    p.add_argument("--engine-direct-url", default="http://127.0.0.1:8080", help="Direct engine URL for warm-up turns (excluded from bridge logs)")
+    p.add_argument("--engine-direct-url", default="", help="Optional direct engine URL for warm-up or --direct-baseline (defaults to --bridge-url).")
     p.add_argument("--engine", default="llama_cpp", choices=["llama_cpp", "strata"])
     p.add_argument("--label", required=True)
     p.add_argument("--build", default="b13604")
