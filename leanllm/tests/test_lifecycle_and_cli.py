@@ -119,6 +119,7 @@ def test_run_engine_never_healthy_fails_nonzero_skips_gateway_and_cleans_up(
                 "run",
                 "--model",
                 "m.gguf",
+                "--ignore-frozen",
                 "--engine-port",
                 str(eng_port),
                 "--port",
