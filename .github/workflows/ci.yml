@@ -37,8 +37,8 @@ jobs:
         run: |
           python -m pip wheel --no-deps . -w "$RUNNER_TEMP/leanllm-dist"
           python -c "
-          import glob, zipfile
-          whl = glob.glob('$RUNNER_TEMP/leanllm-dist/leanllm-*.whl')[0]
+          import glob, os, zipfile
+          whl = glob.glob(os.path.join(os.environ['RUNNER_TEMP'], 'leanllm-dist', 'leanllm-*.whl'))[0]
           with zipfile.ZipFile(whl) as zf:
               names = set(zf.namelist())
               required = [
@@ -49,6 +49,7 @@ jobs:
                   'leanllm/web/assets/fonts/jetbrains-mono-latin.woff2',
                   'leanllm/web/assets/fonts/schibsted-grotesk-latin-ext.woff2',
                   'leanllm/web/assets/fonts/schibsted-grotesk-latin.woff2',
+                  'leanllm/data/frozen_v010.json',
               ]
               missing = [r for r in required if r not in names]
               assert not missing, f'Missing wheel entries: {missing}'
