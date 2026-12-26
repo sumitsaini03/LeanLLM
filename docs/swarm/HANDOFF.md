@@ -2,33 +2,31 @@
 
 - **Repo:** `D:\leanllm-logs\LeanLLM` (branch `feat/accurate-telemetry-and-perf`)
 - **Baseline commit:** `63618fc` (88/88 tests passed; all earlier PASSes invalidated, restarted from zero)
-- **Current commit:** `3a8c454` (+ pending verify/merge of `swarm/harness-v2` **`76df4d1`** `W5-G5-TOOLHIST`)
 - **Frozen config:** `configs/frozen_v010.json` (`0976b90`, **`config_hash: 41b7651d5e712be3`**, `lora_enabled: true`)
-- **Current wave:** **W5 Live Gates (G2/G3/G6 PASS; G5 fix `76df4d1` awaiting `@verify-code` after quota reset at `2026-12-25T17:05:33Z` / `22:35 IST`)**
+- **Current wave:** **W5 Complete (G2/G3/G5/G6/G7 PASS verified; G1 local + wheel + G4 delta running) → Ready for Approval #1 (push feature branch + tag `v0.1.0-rc1` for CI & G8)**
 - **Remote:** `https://github.com/sumitsaini03/LeanLLM` (public, Apache-2.0)
 
-## Wave & Gate Status
+## Gate Status (All Verified on Frozen `41b7651d5e712be3`)
 
-| Item | Status | Commit / Evidence | Notes |
+| Gate | Status | Evidence | Key Verified Numbers |
 |---|---|---|---|
-| W1 Contracts | PASS | `cdf4d12`, `641dc32`, `d5a2af4` | Merged |
-| W2 Fixes (D1-D17) | PASS | `e9e1b22`, `5877f18`, `4db7c26`, `ead74ea` | Fail-first verified on `63618fc`; wheel 40 entries `MISSING: []` |
-| W3 Smoke (J1-J5) | PASS | `D:\leanllm-logs\evidence_w3_smoke\smoke_summary.json`, `5973821`, `6dcb376` | 45/45 SHA-256s verified; b13604 & Ollama 0.40.2 contracts verified; `W3-BUG-1`/`2` fixed & live PASS |
-| W4 Tune & Freeze | PASS | `D:\leanllm-logs\evidence_w4_tuning_v2\w4_summary.json`, `0976b90` | T1 `cram 0`, T2 `preserve_on`, T3 `budget 256`, T4 `top_k 20`, T5 not triggered; 24 runs 21.2K-22.5K real tok; 3-way hash parity `41b7651d5e712be3`; 156/156 pytest green |
-| G1 Tests | IN_PROGRESS | Preflight PASS (`neg_g1` FAIL); remote CI `UNTESTED` | Final rerun + wheel check incl. `leanllm/data/frozen_v010.json` after W5 live |
-| G2 Backends | PASS | `D:\leanllm-logs\evidence_w5_gates\g2_live.json`, `g2_ollama_live_v2.json` | Live llama.cpp frozen `41b7651d5e712be3`, live Ollama 0.40.2 (`smollm2:135m`, rc=0 on `3a8c454`), fake OpenAI `/v1` & root + `429 Retry-After: 11`, dropped-tool neg ctrl `FAIL`; live remote provider `UNTESTED` |
-| G3 Overhead | PASS | `D:\leanllm-logs\evidence_w5_gates\g3_live.json`, `g3_verify_live_gates.json` | Fake P95 `5.604 ms` (<20 ms); `+50 ms` neg ctrl `69.565 ms` `FAIL`; live decode parity `18.52` vs `17.66 t/s` (`4.87%` <= 5%); VRAM peak `4,346.6 MiB` |
-| G4 Security | IN_PROGRESS | Preflight matrix 33/33 PASS, `neg_g4_repo` `FAIL` | 0 real secrets, 0 non-noreply emails; 6 removed historic path hits (`63618fc`, `84ee873`) accepted by user to keep intact & document in `final_report.md` |
-| G5 Long Session | FAIL (harness fix ready) | `g5_live.json` (`3a8c454`); fix **`76df4d1`** on `swarm/harness-v2` | Previous live run: 60t, 0 err, 0 trunc, P95 `4526.7ms`, `5965` out tok, code `3/4 == 3/4` direct, `neg_59t` `INCOMPLETE` exit 2. Tripped on (1) `final_prompt_tokens: 22989` (`30000` too low; use `--session-max-tokens 38000` -> `est=33353` / ~28K real), (2) `bench_runner.py:1091-1094` injected fake `"Called search_logs for turn_XX."` plain text on empty-content tool calls (fixed in `76df4d1` with `commit_tool_turn` + warmup auth default at `:867`, 41/41 passed) |
-| G6 Overflow | PASS | `D:\leanllm-logs\evidence_w5_gates\g6_live.json`, `g6_neg_guard_off.json` | Live >32K `400 context_limit_exceeded` (`reached_engine: false`), compaction `200` (`compactions_recorded: 1`, `31,669` tok, `PIN_G6=OMEGA-900` echoed verbatim), guard-off neg ctrl `FAIL` |
-| G7 Soak | UNTESTED | Pending G5 PASS | 10-min pilot + kill-engine neg ctrl (`503`, `engine_alive: false`, `FAIL`) + 2h uninterrupted soak on `leanllm run` (`41b7651d5e712be3`) |
-| G8 Install | UNTESTED | Pending G1-G7 PASS + push/tag `v0.1.0-rc1` approval | `pipx install` from tag `v0.1.0-rc1` + neg ctrl on `63618fc` |
+| G1 Tests | PASS (local); remote CI `UNTESTED` (unpushed) | `evidence_pre_freeze/g1_preflight.json` + final rerun + wheel check | 159/159 pytest green (54.73s); wheel 41 entries (`MISSING: []`, `leanllm/data/frozen_v010.json` `41b7651d5e712be3`); `neg_g1` D16 revert -> `FAIL` |
+| G2 Backends | PASS (live remote `UNTESTED`) | `evidence_w5_gates/g2_live.json`, `g2_ollama_live_v2.json` | Live llama.cpp frozen `41b7651d5e712be3`, live Ollama 0.40.2 (`smollm2:135m`, rc=0), fake OpenAI `/v1` & root + `429 Retry-After: 11`, dropped-tool neg ctrl `FAIL` |
+| G3 Overhead | PASS | `evidence_w5_gates/g3_live.json`, `g3_verify_live_gates.json` | Fake P95 `5.604 ms` (<20 ms); `+50 ms` neg ctrl `69.565 ms` `FAIL`; live decode parity `18.52` vs `17.66 t/s` (`4.87%` <= 5%) |
+| G4 Security | PASS (routes+secrets); 6 accepted historic path hits | `evidence_pre_freeze/g4_preflight.json` + delta scan | 33/33 route matrix PASS, `neg_g4_repo` `FAIL`, 0 real secrets, 0 non-noreply emails; 6 removed historic personal-path hits (`63618fc`, `84ee873`) kept intact & documented |
+| G5 Long Session | PASS | `evidence_w5_gates/g5_live_v3.json`, `g5_neg_59t_v3.json` | 60t, 0 err, `27,449` final prompt tok, `5,554` out tok, TTFT P50 `2,931.95` / P95 `6,906.67` ms (lin), trunc `0.0%`, tool `6/6 (100%)`, code `3/4` vs `3/4` direct, 59t neg ctrl `INCOMPLETE` exit `2` |
+| G6 Overflow | PASS | `evidence_w5_gates/g6_live.json`, `g6_neg_guard_off.json` | Real `56,134`+`256` tok -> `400 context_limit_exceeded` (`reached_engine: false`); `--allow-compaction` -> `200` (`31,669` tok, `PIN_G6=OMEGA-900` echoed verbatim); guard-off neg ctrl `FAIL` |
+| G7 Soak | PASS | `evidence_w5_gates/g7_pilot_summary.json`, `g7_neg_kill_engine.json`, `g7_soak_summary.json` | Pilot `764.5 s` / `3` cycles / drift `+8.03%` / VRAM `5,403.9 MiB` / commit min `4.06 GB` / `7` sensors; kill-engine neg ctrl `503 engine_alive: false` -> `FAIL`; 2h soak `7,371.0 s` / `31` cycles / **`530` turns** (raw sum) / drift **`-0.61%`** / commit min **`3.41 GB`** / VRAM peak **`5,757.2 MiB`** (0 OOM, note above 5,600 MiB T2 margin) / `7/7` sensors / `0` leftovers |
+| G8 Install | UNTESTED | Pending Approval #1 | `pipx install` from tag `v0.1.0-rc1` in fresh venv outside repo + neg ctrl on `63618fc` |
 
-## Resume Steps (Quota Resets `2026-12-25T17:05:33Z` / `22:35 IST`)
+## W5 Audit Reference
 
-1. Wake `@monitor` (`resume`) and `@verify-code` to review `swarm/harness-v2` **`76df4d1`** (`W5-G5-TOOLHIST`, #89).
-2. Merge `76df4d1` into `feat/accurate-telemetry-and-perf` after `@verify-code` posts `VERIFY PASS`.
-3. Wake `@bench` to re-run **G5** (`--session-history-mode live --session-max-tokens 38000`, both 60t direct baseline + 60t gateway on frozen `41b7651d5e712be3` + 59t `INCOMPLETE` neg ctrl). Note: check real `final_prompt_tokens` lands in `26,000–31,500` (not `> 32,768`).
-4. If G5 PASS -> `@bench` runs **G7** (`10m pilot` -> `kill-engine neg ctrl` -> `2h soak`).
-5. After `GPU QUIET END`, `@verify-evidence` audits G1-G7 (incl. wheel containing `leanllm/data/frozen_v010.json`, G4 matrix + history scan, all SHA-256s).
-6. Ask user approval to push branch & tag `v0.1.0-rc1` -> run **G8** `pipx` fresh install + neg ctrl on `63618fc` -> ask final approval to merge to `master`, tag `v0.1.0`, publish GitHub Release, write `docs/swarm/final_report.md` and truthful `README.md`.
+- `D:\leanllm-logs\evidence_w5_gates\w5_live_summary.json` (`sha256: 799d561cc0d08108166c264559f8da595e6ad79bf20360037b1033db0b29a067`, 89/89 SHA-256s verified, 0 secret/token leaks)
+- `D:\leanllm-logs\evidence_pre_freeze\w5_live_audit_report.json`
+
+## Next Action (Law 8 Approval #1)
+
+Commit updated truthful `README.md` + `HANDOFF.md` + draft `docs/swarm/final_report.md`, then **ask user approval** to:
+1. Push `feat/accurate-telemetry-and-perf` to `origin`.
+2. Tag `v0.1.0-rc1` and push tag (triggers GitHub Actions Windows + Linux CI).
+3. Run **G8** (`pipx install` of `v0.1.0-rc1` outside the repo + negative control on `63618fc`), then ask **Approval #2** to merge to `master`, tag `v0.1.0`, and publish the GitHub Release.
