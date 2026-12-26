@@ -251,12 +251,34 @@ def test_cli_run_attach_doctor_and_loq_6gb_profile(capsys, tmp_path: Path):
     assert "-t" in cmd and "4" in cmd
     assert "-ctxcp" in cmd and "8" in cmd
 
-    # leanllm run --dry-run
-    rc_run = cli_main(["run", "--model", "model.gguf", "--profile", "loq-6gb", "--dry-run"])
+    missing_local = str(tmp_path / "missing_local.json")
+
+    # leanllm run --dry-run (isolated from any local.json and frozen config)
+    rc_run = cli_main([
+        "run",
+        "--model", "model.gguf",
+        "--profile", "loq-6gb",
+        "--ignore-frozen",
+        "--local-config", missing_local,
+        "--dry-run",
+    ])
     assert rc_run == 0
     out_run = json.loads(capsys.readouterr().out)
     assert out_run["mode"] == "managed"
     assert out_run["profile"] == "loq-6gb"
+
+    # leanllm run --dry-run against committed frozen config with explicit --lora (no local.json)
+    rc_frozen = cli_main([
+        "run",
+        "--model", "model.gguf",
+        "--lora", "lora.gguf",
+        "--local-config", missing_local,
+        "--dry-run",
+    ])
+    assert rc_frozen == 0
+    out_frozen = json.loads(capsys.readouterr().out)
+    assert out_frozen["config_source"] == "frozen"
+    assert out_frozen["config_hash"] == "41b7651d5e712be3"
 
     # leanllm attach --dry-run
     rc_att = cli_main(["attach", "--backend", "ollama", "--url", _OLLAMA_URL, "--dry-run"])

@@ -798,7 +798,14 @@ def test_w4_freeze_derives_lora_enabled_and_matches_cli_dry_run(tmp_path: Path, 
     assert manifest["backend_flags"]["lora_enabled"] is True
     assert manifest["config_hash"] == "41b7651d5e712be3"
 
-    rc = cli_main(["run", "--model", "m.gguf", "--lora", "l.gguf", "--frozen-config", str(out_file), "--dry-run"])
+    rc = cli_main([
+        "run",
+        "--model", "m.gguf",
+        "--lora", "l.gguf",
+        "--frozen-config", str(out_file),
+        "--local-config", str(tmp_path / "missing_local.json"),
+        "--dry-run",
+    ])
     assert rc == 0
     dry = json.loads(capsys.readouterr().out)
     assert dry["config_hash"] == manifest["config_hash"]
