@@ -1093,3 +1093,55 @@ def test_w5_g5_live_history_commits_tool_calls_and_warmup_uses_target(monkeypatc
     assert len(asst_tc) == 1
     assert asst_tc[0]["tool_calls"][0]["function"]["name"] == "search_logs"
     assert len(tool_res) == 1
+
+
+def test_w5_g5_maybe_compact_never_orphans_tool_at_min_keep_boundary() -> None:
+    from scripts import bench_tasks as bt
+
+    def _assert_no_orphan_tools(history: list[dict[str, Any]]) -> None:
+        if history:
+            assert history[0].get("role") != "tool", f"orphaned tool at history[0]: {history[0]}"
+        seen_tc_ids: set[str] = set()
+        for msg in history:
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                for tc in msg["tool_calls"]:
+                    if tc.get("id"):
+                        seen_tc_ids.add(str(tc["id"]))
+            elif msg.get("role") == "tool":
+                assert str(msg.get("tool_call_id")) in seen_tc_ids, f"orphaned tool msg: {msg}"
+
+    # Case 1: tool pair straddles min_keep boundary (len=5, keep_recent=3 -> len-min_keep == 2)
+    # Tail exceeds target_tok=max(512, ...) so the primary loop actually pops user+assistant(tool_calls).
+    mgr1 = bt.SessionContextManager(
+        system_prompt="sys",
+        compact_at_tokens=800,
+        compact_strategy="drop_oldest",
+        keep_recent_messages=3,
+    )
+    mgr1.commit_tool_turn(
+        {"role": "user", "content": "call tool " + ("x" * 1600)},
+        [{"id": "tc_1", "type": "function", "function": {"name": "search_logs", "arguments": '{"q":"a"}'}}],
+        '{"ok": true}',
+        turn_idx=1,
+    )
+    mgr1.commit_turn({"role": "user", "content": "follow up " + ("f" * 1600)}, "done")
+    # len(mgr1.history) == 5: [user, assistant(tool_calls), tool, user, assistant]
+    assert len(mgr1.history) == 5
+    mgr1.maybe_compact({"role": "user", "content": "next"}, turn_idx=3)
+    _assert_no_orphan_tools(mgr1.history)
+
+    # Case 2: safety fallback loop pops user+assistant(tool_calls) leaving [tool, user] at len==2
+    mgr2 = bt.SessionContextManager(
+        system_prompt="sys",
+        compact_at_tokens=200,
+        compact_strategy="drop_oldest",
+        keep_recent_messages=10,
+    )
+    mgr2.history = [
+        {"role": "assistant", "content": "huge " + ("y" * 2000), "tool_calls": [{"id": "tc_2", "type": "function", "function": {"name": "search_logs", "arguments": '{"q":"b"}'}}]},
+        {"role": "tool", "tool_call_id": "tc_2", "content": '{"matches": ["ok"]}'},
+        {"role": "user", "content": "tail"},
+    ]
+    # Fallback pops assistant(tool_calls) -> len==2: [tool, user]; drain MUST remove orphaned tool too.
+    mgr2.maybe_compact({"role": "user", "content": "final"}, turn_idx=3)
+    _assert_no_orphan_tools(mgr2.history)

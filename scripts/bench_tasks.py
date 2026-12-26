@@ -996,11 +996,11 @@ class SessionContextManager:
             # Drop a user+assistant (plus matching tool results) unit atomically
             if (len(self.history) - min_keep) >= 2 and self.history[0].get("role") == "user":
                 remove_n = 2
-                while remove_n < (len(self.history) - min_keep) and self.history[remove_n].get("role") == "tool":
+                while remove_n < len(self.history) and self.history[remove_n].get("role") == "tool":
                     remove_n += 1
             else:
                 remove_n = 1
-                while remove_n < (len(self.history) - min_keep) and self.history[remove_n].get("role") == "tool":
+                while remove_n < len(self.history) and self.history[remove_n].get("role") == "tool":
                     remove_n += 1
             for _ in range(remove_n):
                 old = self.history.pop(0)
@@ -1014,7 +1014,7 @@ class SessionContextManager:
             dropped += 1
             if self.compact_strategy == "sliding_summary":
                 self.summary_lines.append(self._summarize_message(old))
-            while len(self.history) > 2 and self.history[0].get("role") == "tool":
+            while self.history and self.history[0].get("role") == "tool":
                 old_t = self.history.pop(0)
                 dropped += 1
                 if self.compact_strategy == "sliding_summary":
