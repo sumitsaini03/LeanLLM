@@ -1165,3 +1165,105 @@ def test_v012_kpi3_ollama_v1_cached_tokens():
     assert m_miss["cached_prompt_tokens"]["reason"]
 
 
+def test_v012_cache1_prompt_n_populated_for_prefix_hit_pct():
+    from server.metrics_core import summarize_run_turns
+
+    # Ollama /v1/* non-stream & stream with usage.prompt_tokens=1374, cached_tokens=1338 -> prompt_n=36 (97.4%)
+    class _OllamaCacheSSE(httpx.AsyncByteStream):
+        def __init__(self, usage_obj: dict[str, Any]):
+            self._usage = usage_obj
+
+        async def __aiter__(self):
+            yield f'data: {json.dumps({"choices":[{"index":0,"delta":{"content":"hi"}}]})}\n\n'.encode()
+            yield f'data: {json.dumps({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":self._usage})}\n\n'.encode()
+            yield b"data: [DONE]\n\n"
+
+    async def _ol_v1_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path in ("/api/ps", "/api/tags"):
+            return httpx.Response(200, json={"models": []})
+        body = json.loads(req.content)
+        usage = {"prompt_tokens": 1374, "completion_tokens": 16, "prompt_tokens_details": {"cached_tokens": 1338}}
+        if body.get("stream"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_OllamaCacheSSE(usage))
+        return httpx.Response(
+            200,
+            json={
+                "id": "o1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": usage,
+            },
+        )
+
+    app_v1 = create_gateway_app(
+        create_adapter("ollama", _LOCAL_URL),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ol_v1_handler), base_url=_LOCAL_URL),
+    )
+    tc_v1 = TestClient(app_v1)
+    assert tc_v1.post("/v1/chat/completions", headers=_AUTH, json={"model": "qwen2.5:1.5b", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    assert tc_v1.post("/v1/chat/completions", headers=_AUTH, json={"model": "qwen2.5:1.5b", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    for rec in app_v1.state.turn_log:
+        assert rec["cache_n"] == 1338
+        assert rec["prompt_n"] == 36
+    summ = summarize_run_turns(app_v1.state.turn_log)
+    assert summ["prefix_cache_hit_pct"] == 97.4
+
+    # Ollama native /api/chat (non-stream & stream) with prompt_eval_count=1374, prompt_eval_cached_count=1338 -> prompt_n=36
+    async def _ol_nat_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": []})
+        if req.url.path == "/api/show":
+            return httpx.Response(404, json={"error": "not found"})
+        body = json.loads(req.content)
+        stats = {
+            "model": "qwen2.5:1.5b",
+            "done": True,
+            "done_reason": "stop",
+            "prompt_eval_count": 1374,
+            "prompt_eval_duration": 50_000_000,
+            "eval_count": 16,
+            "eval_duration": 100_000_000,
+            "prompt_eval_cached_count": 1338,
+        }
+        if body.get("stream") is False:
+            return httpx.Response(200, json={**stats, "message": {"role": "assistant", "content": "hi"}})
+        nd = (json.dumps({**stats, "message": {"role": "assistant", "content": "hi"}}) + "\n").encode()
+        return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=nd)
+
+    app_nat = create_gateway_app(
+        create_adapter("ollama", _LOCAL_URL),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ol_nat_handler), base_url=_LOCAL_URL),
+    )
+    tc_nat = TestClient(app_nat)
+    assert tc_nat.post("/api/chat", json={"model": "qwen2.5:1.5b", "stream": False, "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    assert tc_nat.post("/api/chat", json={"model": "qwen2.5:1.5b", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    for rec in app_nat.state.turn_log:
+        assert rec["cache_n"] == 1338
+        assert rec["prompt_n"] == 36
+
+    # llama.cpp timings.prompt_n is preserved directly (never overwritten by subtraction)
+    async def _lc_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/props":
+            return httpx.Response(404, json={})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1144, "completion_tokens": 8},
+                "timings": {"prompt_n": 120, "cache_n": 1024, "predicted_n": 8, "prompt_per_second": 200.0, "predicted_per_second": 20.0},
+            },
+        )
+
+    app_lc = create_gateway_app(
+        create_adapter("llamacpp", _LOCAL_URL, mode="managed"),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_lc_handler), base_url=_LOCAL_URL),
+    )
+    assert TestClient(app_lc).post("/v1/chat/completions", headers=_AUTH, json={"model": "m", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    assert app_lc.state.turn_log[-1]["prompt_n"] == 120
+    assert app_lc.state.turn_log[-1]["cache_n"] == 1024
+
+
+
