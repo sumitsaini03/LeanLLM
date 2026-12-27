@@ -384,7 +384,38 @@ Proven on **Windows**, RTX 3050 6 GB (driver `621.40`), Ryzen 5 7235HS, 24 GB RA
 - **T5 (`-cms 2048`):** `UNTESTED` (not triggered — `0` `cache_n` drops, max continuing `prompt_n = 2,471` across 24 tuning runs).
 - **2-hour soak peak VRAM:** reached **`5,757.2 MiB`** (0 OOM/crashes, under 6,144 MiB hardware cap, above T2's 5,600 MiB tuning target margin).
 - **Pre-turn `/health` on auth-protected `llama.cpp`:** reports `context_limit: null` until the first authenticated turn populates the cache (unauthenticated `/health` intentionally never sends the engine key outbound).
+- **Attach-mode `engine offline` label on Ollama:** `GET /api/kpis` displays `engine offline` (and `N/A` for queue/KV/preemption) when attached to Ollama because Ollama exposes no Prometheus `/metrics` endpoint; `GET /health` still reports `ok: true` and `context_limit: 8192 (ollama_api_ps)`.
 - **Historic git paths:** 6 pre-fix personal-path references in commits `63618fc` and `84ee873` were removed from `HEAD`; history was left intact.
+
+---
+
+## Live Ollama Multi-Prompt Test Run (`smollm2:135m`)
+
+Tested live on the laptop RTX 3050 6 GB via `leanllm attach --backend ollama --url http://127.0.0.1:11434 --port 8788` (side-by-side while `llama-server` remained running on `:8080` / `:8787`).
+
+- **Model:** `smollm2:135m` (`134.52M` params, `F16`, GGUF, `size_vram`: `500,590,181` bytes / ~`477 MiB`)
+- **Ollama:** `0.40.2`, runner `llamacpp`, `/api/ps` `context_length: 8192` (`ollama_api_ps`), gateway `config_hash: 0b86a86045b10e2d`
+- **Dashboard run ID:** `20261227T011328Z-ollama-smollm2-135m-demo` (`6` measured turns, `TTFT P50 61.8 ms / P95 71.7 ms`, `ITL P50 3.17 ms / P99 8.19 ms`, weighted decode **`298.4 tok/s`**, `CPU pkg 13.22 W` via `pdh_rapl_pkg`, `finish_reason: {"stop": 5, "length": 1}`)
+
+![LeanLLM live dashboard showing the 6-prompt Ollama smollm2:135m test run](docs/assets/ollama-smollm2-135m-live.png)
+
+| ID | Task | Route (Mode) | HTTP | Client TTFT | Mean ITL | Total | In / Out tok | Decode tok/s | Finish | Model Output / Grade |
+|---|---|---|---|---:|---:|---:|---:|---:|---|---|
+| **P1** | Factual Q&A | `/v1/chat/completions` (SSE) | `200` | `72.06 ms` | `4.33 ms` | `117.69 ms` | `42 / 8` | `175.35` *(est)* | `stop` | `"The capital of Japan is Tokyo."` |
+| **P2** | Arithmetic (`17 * 23`) | `/v1/chat/completions` (SSE) | `200` | `68.66 ms` | `3.66 ms` | `381.64 ms` | `48 / 81` | `258.80` *(est)* | `stop` | Answered `450` (incorrect; expected `391` — 135M math limit) |
+| **P3** | Code gen (`is_palindrome`) | `/v1/chat/completions` (SSE) | `200` | `75.04 ms` | `3.30 ms` | `720.51 ms` | `63 / 192` | `297.46` *(est)* | `stop` | Valid Python function; **4/4 unit-test assertions passed** |
+| **P4** | RAM vs VRAM (3 bullets) | `/v1/chat/completions` (SSE) | `200` | `65.51 ms` | `3.23 ms` | `624.52 ms` | `49 / 170` | `304.11` *(est)* | `stop` | Completed; conflated RAM as part of the GPU (135M accuracy limit) |
+| **P5** | 3 local SLM benefits | `/api/chat` *(default NDJSON)* | `200` | `53.58 ms` | `3.21 ms` | `461.60 ms` | `42 / 124` | `313.08` *(Ollama duration)* | `stop` | Listed 3 points (latency, accuracy, efficiency) |
+| **P6** | Haiku completion | `/api/generate` *(default NDJSON)* | `200` | `52.69 ms` | `3.23 ms` | `323.04 ms` | `47 / 80` | `310.61` *(Ollama duration)* | `length` | Looped `"a quiet laptop fan"` until `num_predict: 80` |
+
+*Exact **P3** code produced by `smollm2:135m` (passed 4/4 assertions: Panama palindrome, `"race a car"`, `""`, `"No 'x' in Nixon"`):*
+```python
+def is_palindrome(s: str) -> bool:
+    s = ''.join(c for c in s if c.isalnum()).lower()
+    return s == s[::-1]
+```
+
+*(Client timings include gateway loopback overhead; OpenAI SSE decode tok/s is estimated from `completion_tokens / (total - ttft)`, while Ollama native `/api/*` decode tok/s is computed from Ollama's `eval_duration`.)*
 
 ---
 
