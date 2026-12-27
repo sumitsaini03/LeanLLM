@@ -688,10 +688,15 @@ class OllamaAdapter(BackendAdapter):
             comp_tok = usage.get("completion_tokens")
             prefill_tps = None
             decode_tps = None
-            cached = None
+            details = usage.get("prompt_tokens_details") or {}
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
             prefill_reason = "Ollama only reports prefill/decode duration on native /api/* routes"
             decode_reason = "Ollama only reports prefill/decode duration on native /api/* routes"
-            cache_reason = "Ollama only reports prompt_eval_cached_count on native /api/* routes"
+            cache_reason = (
+                None
+                if cached is not None
+                else "usage.prompt_tokens_details.cached_tokens not reported by Ollama /v1/* route"
+            )
 
         return {
             "ttft_ms": MetricValue(ttft_ms, ttft_ms is not None, None if ttft_ms is not None else "No content, reasoning, or tool-call event received").to_dict(),
