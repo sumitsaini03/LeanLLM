@@ -574,6 +574,22 @@ def create_gateway_app(
             "cpu_energy_j": res.get("cpu_energy_j"),
         }
 
+    def _resolve_prompt_n(body: dict[str, Any] | None, prompt_tokens: Any, cache_n: Any) -> int | None:
+        if isinstance(body, dict):
+            timings = body.get("timings")
+            if isinstance(timings, dict):
+                pn = timings.get("prompt_n")
+                if isinstance(pn, int) and not isinstance(pn, bool):
+                    return pn
+        if (
+            isinstance(prompt_tokens, int)
+            and not isinstance(prompt_tokens, bool)
+            and isinstance(cache_n, int)
+            and not isinstance(cache_n, bool)
+        ):
+            return max(0, prompt_tokens - cache_n)
+        return None
+
     def _stream_itl_stats(
         itl_samples_ms: list[float],
         gen_ms: float | None,
@@ -1474,6 +1490,11 @@ def create_gateway_app(
                     "prompt_tokens_estimated": count_estimated,
                     "completion_tokens": metrics["completion_tokens"]["value"],
                     "cache_n": metrics["cached_prompt_tokens"]["value"],
+                    "prompt_n": _resolve_prompt_n(
+                        data,
+                        metrics["prompt_tokens"]["value"],
+                        metrics["cached_prompt_tokens"]["value"],
+                    ),
                     "prefill_tps": metrics["prefill_tps"]["value"],
                     "decode_tps": metrics["decode_tps"]["value"],
                     "finish_reason": reliability.get("finish_reason") if reliability else None,
@@ -1659,6 +1680,11 @@ def create_gateway_app(
                         "prompt_tokens_estimated": count_estimated,
                         "completion_tokens": metrics["completion_tokens"]["value"],
                         "cache_n": metrics["cached_prompt_tokens"]["value"],
+                        "prompt_n": _resolve_prompt_n(
+                            meta["metrics_body"],
+                            metrics["prompt_tokens"]["value"],
+                            metrics["cached_prompt_tokens"]["value"],
+                        ),
                         "prefill_tps": metrics["prefill_tps"]["value"],
                         "decode_tps": metrics["decode_tps"]["value"],
                         "finish_reason": reliability["finish_reason"],
@@ -1855,6 +1881,11 @@ def create_gateway_app(
                     "prompt_tokens": metrics["prompt_tokens"]["value"],
                     "completion_tokens": metrics["completion_tokens"]["value"],
                     "cache_n": metrics["cached_prompt_tokens"]["value"],
+                    "prompt_n": _resolve_prompt_n(
+                        data,
+                        metrics["prompt_tokens"]["value"],
+                        metrics["cached_prompt_tokens"]["value"],
+                    ),
                     "prefill_tps": metrics["prefill_tps"]["value"],
                     "decode_tps": metrics["decode_tps"]["value"],
                     "metrics": metrics,
@@ -1986,6 +2017,11 @@ def create_gateway_app(
                         "prompt_tokens": metrics["prompt_tokens"]["value"],
                         "completion_tokens": metrics["completion_tokens"]["value"],
                         "cache_n": metrics["cached_prompt_tokens"]["value"],
+                        "prompt_n": _resolve_prompt_n(
+                            parser.last_json,
+                            metrics["prompt_tokens"]["value"],
+                            metrics["cached_prompt_tokens"]["value"],
+                        ),
                         "prefill_tps": metrics["prefill_tps"]["value"],
                         "decode_tps": metrics["decode_tps"]["value"],
                         "finish_reason": parser.done_reason,
