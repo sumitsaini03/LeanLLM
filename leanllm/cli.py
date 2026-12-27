@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import signal
 import subprocess
 import sys
@@ -68,6 +69,7 @@ def _display_base_url(host: str, port: int) -> str:
 
 
 def _read_gpu_vram() -> dict[str, Any]:
+    nvml_err: str | None = None
     try:
         import pynvml  # type: ignore
 
@@ -79,13 +81,45 @@ def _read_gpu_vram() -> dict[str, Any]:
         mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
         return {
             "available": True,
+            "source": "nvml",
             "gpu_name": name,
             "vram_used_mb": round(mem.used / (1024 * 1024), 1),
             "vram_total_mb": round(mem.total / (1024 * 1024), 1),
             "vram_free_mb": round(mem.free / (1024 * 1024), 1),
         }
     except Exception as exc:
-        return {"available": False, "reason": str(exc)}
+        nvml_err = str(exc)
+
+    # Fallback: query nvidia-smi when nvidia-ml-py / pynvml is not installed.
+    if shutil.which("nvidia-smi"):
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.used,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            line = (proc.stdout or "").strip().splitlines()[0] if (proc.stdout or "").strip() else ""
+            if proc.returncode == 0 and line:
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 4:
+                    return {
+                        "available": True,
+                        "source": "nvidia-smi",
+                        "gpu_name": parts[0],
+                        "vram_used_mb": round(float(parts[1]), 1),
+                        "vram_total_mb": round(float(parts[2]), 1),
+                        "vram_free_mb": round(float(parts[3]), 1),
+                    }
+        except Exception as smi_exc:
+            return {"available": False, "reason": f"nvml: {nvml_err}; nvidia-smi: {smi_exc}"}
+
+    return {"available": False, "reason": nvml_err or "No supported NVIDIA GPU interface found"}
 
 
 def _extract_ollama_show_context(show_payload: dict[str, Any]) -> int | None:
@@ -241,6 +275,81 @@ def run_doctor(
     if vm.available / (1024**3) < 2.0:
         report["warnings"].append("Available RAM is under 2.0 GB.")
     return report
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    """Create or update ~/.leanllm/local.json (paths only) for zero-flag `leanllm run`."""
+    out_path = Path(args.out).expanduser() if args.out else (resolve_state_dir() / "local.json")
+    if out_path.exists() and not args.force:
+        if args.non_interactive or not sys.stdin.isatty():
+            raise SystemExit(
+                f"Error: {out_path} already exists. Pass --force to overwrite."
+            )
+        ans = input(f"{out_path} already exists. Overwrite? [y/N]: ").strip().lower()
+        if ans not in ("y", "yes"):
+            print("Aborted without modifying existing config.")
+            return 1
+
+    detected_exe = shutil.which("llama-server") or "llama-server"
+    engine_exe = (args.engine_exe or "").strip()
+    model_path = (args.model or "").strip()
+    lora_path = (args.lora or "").strip()
+    api_key_file = (args.api_key_file or "").strip()
+
+    if not args.non_interactive and sys.stdin.isatty():
+        if not engine_exe:
+            entered = input(f"Path to llama-server executable [{detected_exe}]: ").strip().strip('"')
+            engine_exe = entered or detected_exe
+        if not model_path:
+            model_path = input("Path to GGUF model file (required): ").strip().strip('"')
+        if args.lora is None:
+            lora_path = input("Path to optional LoRA GGUF file (Enter to skip): ").strip().strip('"')
+        if args.api_key_file is None:
+            api_key_file = input("Path to optional engine API key file outside repo (Enter to skip): ").strip().strip('"')
+    elif not engine_exe:
+        engine_exe = detected_exe
+
+    if not model_path:
+        raise SystemExit("Error: --model <gguf> is required.")
+
+    if api_key_file:
+        key_p = Path(api_key_file).expanduser()
+        if key_p.is_file():
+            try:
+                load_engine_key_file(str(key_p), repo_root=REPO_ROOT)
+            except Exception as exc:
+                raise SystemExit(f"Error: invalid --api-key-file: {exc}") from exc
+
+    payload: dict[str, str] = {
+        "engine_exe": engine_exe,
+        "model_path": model_path,
+    }
+    if lora_path:
+        payload["lora_path"] = lora_path
+    if api_key_file:
+        payload["api_key_file"] = api_key_file
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(out_path)
+
+    print(f"Saved local config to {out_path}")
+    try:
+        frozen_p = resolve_frozen_config_path(None)
+        _, frozen_meta = load_frozen_profile(frozen_p)
+        if bool((frozen_meta.get("backend_flags") or {}).get("lora_enabled", False)) and not lora_path:
+            print(
+                "[NOTE] Bundled frozen_v010.json expects lora_enabled=True. "
+                "When running without a LoRA, use: leanllm run --ignore-frozen",
+                file=sys.stderr,
+            )
+    except Exception:
+        pass
+    print("Next steps:")
+    print("  1) leanllm run")
+    print("  2) Open http://127.0.0.1:8787/")
+    return 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -677,6 +786,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_att.add_argument("--quiet", action="store_true", default=False)
     p_att.add_argument("--dry-run", action="store_true", default=False)
     p_att.set_defaults(func=_cmd_attach)
+
+    p_init = sub.add_parser("init", help="Write ~/.leanllm/local.json (paths only) so `leanllm run` needs no flags")
+    p_init.add_argument("--engine-exe", default=None, help="Path to llama-server executable")
+    p_init.add_argument("--model", default=None, help="Path to GGUF model file")
+    p_init.add_argument("--lora", default=None, help="Optional LoRA GGUF path")
+    p_init.add_argument("--api-key-file", default=None, help="Optional engine API key file path (outside repo)")
+    p_init.add_argument("--out", default=None, help="Output config path (default: ~/.leanllm/local.json)")
+    p_init.add_argument("--non-interactive", action="store_true", default=False, help="Do not prompt on stdin")
+    p_init.add_argument("--force", action="store_true", default=False, help="Overwrite existing local config")
+    p_init.set_defaults(func=_cmd_init)
 
     p_doc = sub.add_parser("doctor", help="Check engine, VRAM, RAM, ports, flags, and context size")
     p_doc.add_argument("--backend", default="llamacpp", choices=["llamacpp", "ollama", "openai"])
