@@ -2178,8 +2178,12 @@ hf download ${model.repo}${cont}
       const scope = payload.scope || {};
       const excl = scope.excluded_rows > 0 ? ` (${scope.excluded_rows} other-config rows excluded)` : '';
       const engState = payload.engine_online ? 'engine online' : 'engine offline';
+      const labelText = scope.label || 'auto';
+      const modelInfo = payload.model_name && !String(labelText).includes(String(payload.model_name))
+        ? ` \u00b7 model ${payload.model_name}`
+        : '';
       const ctxInfo = payload.context_limit != null ? ` \u00b7 ctx ${fmtInt(payload.context_limit)}` : (payload.context_limit_display === 'N/A' ? ' \u00b7 ctx N/A' : '');
-      const txt = `Scope: ${scope.label || 'auto'}${excl} \u00b7 ${payload.sample_runs || 0} turn${payload.sample_runs === 1 ? '' : 's'} \u00b7 ${engState}${ctxInfo}`;
+      const txt = `Scope: ${labelText}${modelInfo}${excl} \u00b7 ${payload.sample_runs || 0} turn${payload.sample_runs === 1 ? '' : 's'} \u00b7 ${engState}${ctxInfo}`;
       if (hdrMeta.textContent !== txt) hdrMeta.textContent = txt;
     }
   }
