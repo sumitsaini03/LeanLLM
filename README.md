@@ -108,6 +108,21 @@ All routes enforce `Host`/`Origin` checks (`403`, no wildcard CORS). Non-loopbac
 
 ---
 
+## Live Ollama Benchmark (`qwen2.5:1.5b` @ 32K, 100% GPU)
+
+Tested on RTX 3050 6 GB (`OLLAMA_CONTEXT_LENGTH=32768`, Ollama `0.40.2`, `Q4_K_M`, `size_vram: 2,115,732,766` B / 100% GPU, `config_hash: 0b86a86045b10e2d`).
+
+![LeanLLM dashboard showing the 60-turn qwen2.5:1.5b Ollama run at 32K context](docs/assets/qwen25-1.5b-hero.png)
+
+| Run | Summary |
+|---|---|
+| **10 diverse prompts** (`20261227T012708Z`) | `10/10` HTTP `200`, TTFT P50 `69.0 ms` / P95 `340.8 ms`, ITL P50 `9.48 ms` / P95 `10.59 ms`, tool `1/1` (`100%`), graded `2/3` (`66.7%`), native `/api/chat` & `/api/generate` default NDJSON `done: true` |
+| **60-turn session** (`20261227T012715Z`) | `60/60` HTTP `200`, `0` errors, `0` trunc, `908 → 24,594` prompt tok (**`97.39%`** prefix cache hit), TTFT P50 `320.44 ms` / P95 `480.45 ms`, ITL P50 `12.70 ms`, non-tool decode `81.13 tok/s`, tools **`6/6 (100%)`**, code **`3/4`**, VRAM `3,399 MiB` max, commit min `6.53 GiB`, GPU energy `2,203.15 J` (`n=10`, `43.03 s`) |
+
+*(Full 10-prompt/18-KPI table & caveats in commit `98fa3df`; [full-height screenshot](docs/assets/qwen25-1.5b-full.png). Note: `v0.1.2` candidates — add `qwen2.5:1.5b` roofline profile, map Ollama OpenAI `cached_tokens` → `cache_n`, and add live Ollama `/metrics` online label.)*
+
+---
+
 ## Verified Status & Limits (`v0.1.0` / `v0.1.1`)
 
 Tested on **Windows**, RTX 3050 6 GB (driver `621.40`), Ryzen 5 7235HS, 24 GB RAM, `llama.cpp b13604` (`eab7ba7ff`), `Ollama 0.40.2` (`smollm2:135m`), Python `3.14.6` (CI: Ubuntu & Windows × Python `3.11`/`3.12`).
