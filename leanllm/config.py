@@ -8,6 +8,7 @@ never hardcoded in tracked repo files.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -419,9 +420,28 @@ PROFILES: dict[str, EngineProfile] = {
 }
 
 
+def default_local_config_paths() -> tuple[Path, ...]:
+    """Return local config search order: cwd, state dir (LEANLLM_HOME / ~/.leanllm), repo root."""
+    env_home = os.environ.get("LEANLLM_HOME", "").strip()
+    state_dir = Path(env_home).expanduser() if env_home else (Path.home() / ".leanllm")
+    raw = (
+        Path.cwd() / "configs" / "local.json",
+        state_dir / "local.json",
+        REPO_ROOT / "configs" / "local.json",
+    )
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in raw:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return tuple(out)
+
+
 def load_local_config(path: str | Path | None = None, *, warn_ignored: bool = True) -> dict[str, Any]:
     """Load uncommitted local machine config (strictly local paths only)."""
-    candidates = [Path(path)] if path else list(DEFAULT_LOCAL_CONFIG_PATHS)
+    candidates = [Path(path)] if path else list(default_local_config_paths())
     for p in candidates:
         if p.is_file():
             try:
