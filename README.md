@@ -419,6 +419,96 @@ def is_palindrome(s: str) -> bool:
 
 ---
 
+## Live Ollama 1.5B Benchmark (`qwen2.5:1.5b` — 10 Prompts + 60-Turn Session)
+
+Tested on the laptop RTX 3050 6 GB with `llama-server` stopped so `qwen2.5:1.5b` ran **100% on GPU** (`OLLAMA_CONTEXT_LENGTH=32768`, `leanllm attach --backend ollama --url http://127.0.0.1:11434 --port 8787`). Every metric below was independently recomputed from raw JSONL/JSON logs.
+
+- **Model:** `qwen2.5:1.5b` (`1,543,714,304` params / 28 blocks, `Q4_K_M`, GGUF/`qwen2`, `986,061,892` B disk, capabilities `["completion", "tools"]`, digest `65ec0654...dc57b`)
+- **Ollama & Gateway:** Ollama `0.40.2`, runner `llamacpp`, `/api/ps`: `context_length: 32768`, `size: 2,115,732,766` B / `size_vram: 2,115,732,766` B (**100% GPU offload**), gateway `config_hash: 0b86a86045b10e2d`
+
+![LeanLLM live dashboard showing the 60-turn qwen2.5:1.5b Ollama run at 32K context](docs/assets/qwen25-1.5b-hero.png)
+
+<details>
+<summary>View full-height dashboard screenshot (1440×2600)</summary>
+
+![Full-height LeanLLM dashboard for qwen2.5:1.5b 60-turn run](docs/assets/qwen25-1.5b-full.png)
+
+</details>
+
+### Run 1: 10 Diverse Prompts (`20261227T012708Z-ollama-qwen25-1-5b-10p`)
+
+`10/10` HTTP `200` · `678` prompt / `632` output tokens · `stop: 8, tool_calls: 1, length: 1` (`10.0%` truncated) · gateway `task_success: 66.7%` (`2/3` graded), `tool_parsed: 100.0%` (`1/1`) · TTFT P50 `69.0 ms` / P95 `340.8 ms` · ITL P50 `9.48 ms` / P95 `10.59 ms` (`n=587`).
+
+| ID | Task | Route (Mode) | TTFT | Gen / Total | In / Out tok | Decode tok/s | Finish | Result / Grade |
+|---|---|---|---:|---:|---:|---:|---|---|
+| **P1** | Factual Q&A (sea east of Japan) | `/v1/chat/completions` (SSE) | `80.84 ms` | `205.31 / 286.15 ms` | `20` out | `97.41` | `stop` | Incorrect (said "Pacific Ocean" instead of Sea of Japan) |
+| **P2** | Arithmetic (`17 * 23`) | `/v1/chat/completions` (SSE) | `70.75 ms` | `114.99 / 185.74 ms` | `12` out | `104.36` | `stop` | **PASS** (`391`) |
+| **P3** | Code gen (`is_palindrome`) | `/v1/chat/completions` (SSE) | `80.15 ms` | `600.46 / 680.61 ms` | `63` out | `104.92` | `stop` | **PASS** (`4/4` Python assertions) |
+| **P4** | Structured JSON (Python) | `/v1/chat/completions` (SSE) | `71.67 ms` | `835.92 / 907.59 ms` | `89` out | `106.47` | `stop` | FAIL strict `json.loads` (wrapped in ```` ```json ```` fences; `"year": "1991"`) |
+| **P5** | Tool call (`get_weather`) | `/v1/chat/completions` (SSE) | `343.59 ms` | `18.07 / 361.65 ms` | `28` out | `1549.53` *(1-chunk burst)* | `tool_calls` | **PASS** (`{"city":"Tokyo","unit":"celsius"}`) |
+| **P6** | Technical (RAM vs VRAM) | `/v1/chat/completions` (SSE) | `75.78 ms` | `1566.43 / 1642.20 ms` | `165` out | `105.34` | `stop` | Completed (`2` bullet lines; asked for `3`) |
+| **P7** | Logic (bat & ball) | `/v1/chat/completions` (SSE) | `81.25 ms` | `1819.11 / 1900.37 ms` | `192` out | `105.55` | `length` | **PASS** (`5 cents`, hit `max_tokens: 192`) |
+| **P8** | Creative haiku | `/v1/chat/completions` (SSE) | `80.72 ms` | `184.31 / 265.03 ms` | `20` out | `108.51` | `stop` | Completed (`3` lines) |
+| **P9** | Native chat | `/api/chat` *(default NDJSON)* | `61.57 ms` | `272.87 / 334.44 ms` | `44 / 28` | `104.49` *(Ollama)* | `stop` | `done: true`, `28` chunks, `cache_n: 24` |
+| **P10** | Native generate | `/api/generate` *(default NDJSON)* | `59.75 ms` | `144.51 / 204.26 ms` | `45 / 15` | `106.36` *(Ollama)* | `stop` | `done: true`, `15` chunks, `cache_n: 29` |
+
+*(P9/P10 Ollama `prefill_tps` reported `2,059.83` and `2,207.94 tok/s`, dividing total `prompt_tokens` including `cache_n` by `prompt_eval_duration`.)*
+
+### Run 2: 60-Turn Long-Running Growing Session (`20261227T012715Z-ollama-qwen25-1-5b-60t-long`)
+
+- **Turns / Reliability:** `60/60` HTTP `200`, `0` errors, `0` truncations (`stop: 54, tool_calls: 6`), busy time `39.84 s`, HW sample span `43.03 s` (`n=10`).
+- **Context growth & caching:** `908 → 24,594` prompt tokens (sum `877,959`; Ollama OpenAI `cached_tokens` sum `855,011` = **`97.39%` prefix cache hit**).
+- **Output:** `1,739` tokens (`1,610` non-tool, `129` tool).
+- **Client TTFT (nearest-rank, all 60):** P50 **`320.44 ms`** / P95 **`480.45 ms`** / P99 **`512.21 ms`** (min `119.42`, max `512.21`; chat `n=50` `320.44/498.32`, code `n=4` `186.05/269.99`, tool `n=6` `370.19/473.24`).
+- **Client ITL (`n=1,502` non-tool chunks):** P50 **`12.70 ms`** / P95 **`15.17 ms`** / P99 **`16.76 ms`** (mean `12.67`, max `56.53`).
+- **Client decode throughput:** all-60 weighted `86.93 tok/s` (median `83.47`, includes 6 single-chunk tool-call bursts `668.78–1,254.57`); **non-tool (`n=54`) weighted `81.10 tok/s` / median `81.13 tok/s` (`66.02–105.10`)**.
+- **Tool calls & coding:** **`6/6` (`100.0%`)** structured tool calls parsed with matching arguments (committed as real assistant+tool pairs); **`3/4`** Python coding tasks passed unit tests (`t10_slugify`, `t25_merge_intervals`, `t40_chunk_list` PASS; `t55_top_k_words` FAIL `AssertionError`). Gateway `task_success`: `90.0%` (`9/10` graded turns).
+
+### Hardware Telemetry During 60-Turn Session (`hw_samples_60t.jsonl`, `n=10`, `43.03 s`)
+
+| Sensor | Min | Mean | Max | Notes |
+|---|---:|---:|---:|---|
+| VRAM used (NVML) | `3,375 MiB` | `3,389.8 MiB` | `3,399 MiB` | `2,745 MiB` free min (of `6,144 MiB`) |
+| System RAM used | `10.88 GiB` | `11.17 GiB` | `11.35 GiB` | `12.34 GiB` available min (of `23.69 GiB`) |
+| Windows Commit used | `19.51 GiB` | `19.59 GiB` | `19.71 GiB` | **`6.53 GiB` headroom min** (of `26.24 GiB`) |
+| GPU / MemCtrl util | `6% / 2%` | `71.6% / 61.2%` | `100% / 94%` | RTX 3050 6 GB Laptop (`driver 621.40`) |
+| GPU Temp / Clocks | `54°C / 1755 MHz` | `58.5°C / 1915.9 MHz` | `61°C / 1972 MHz` | Mem clock steady `7,001 MHz` |
+| PCIe TX / RX | `2.72 / 5.10 MB/s` | `57.52 / 43.08 MB/s` | `94.17 / 77.29 MB/s` | Gen4 x8 |
+| CPU util / Hard page faults | `28.1% / 0/s` | `48.29% / 22.47/s` | `65.6% / 170.4/s` | `page_reads_s` max `13.1/s` |
+| GPU Power / Energy | `38.70 W` | `51.51 W` | `60.10 W` | Integrated **`2,203.15 J`** (trapezoid) |
+| CPU Package Power / Energy | `12.51 W` | `15.30 W` | `17.06 W` | `pdh_rapl_pkg` · Integrated **`658.03 J`** |
+
+### All 18 Dashboard KPIs (`GET /api/kpis`, Run 2 Default Scope)
+
+| KPI Tile | Value | Tag | Reason / Detail |
+|---|---:|---|---|
+| Goodput | `N/A` | `na` | No SLO turns with `busy_ms` in scope |
+| SLO attainment | `N/A` | `na` | No eligible turns in scope (`slo_fail_missing: 60`) |
+| TTFT P50 / P95 / P99 | `505.9 ms` (P99) | `stale` | P50 `313.7` / P95 `475.2` (`n=60`, low-confidence P99) |
+| ITL P50 / P95 / P99 | `16.81 ms/tok` (P99) | `stale` | P50 `12.74` / P95 `15.21` (`n=1,502` per-token chunks) |
+| Queueing delay | `N/A` | `na` | Engine offline (Ollama exposes no `/metrics`) |
+| Effective batch size | `N/A` | `na` | Engine offline (Ollama exposes no `/metrics`) |
+| Prefill throughput | `N/A` | `na` | No prefill throughput in scope (OpenAI route omits `prompt_eval_duration`) |
+| Decode throughput | `86.4 tok/s` | `stale` | Weighted run (`n=60`, `86.42` in `/api/runs`) |
+| KV cache utilization | `N/A` | `na` | Engine offline (Ollama exposes no `/metrics`) |
+| Prefix cache hit rate | `N/A` | `na` | No `cache_n` data in scope *(adapter gap — Ollama OpenAI reported `97.39%` `cached_tokens`)* |
+| Preemption rate | `N/A` | `na` | Engine offline (`aborted_total: 0`) |
+| Speculative accept rate | `N/A` | `na` | No speculative draft tokens |
+| Memory BW utilization | `23.1%` | `estimated` | Fallback `qwen4-35b-a3b` roofline preset (`GPU 38.89/168.02 GB/s`) |
+| Arithmetic intensity | `3.53 FLOP/B` | `estimated` | Fallback `qwen4-35b-a3b` roofline preset (`2 × 3.8B / 2.15 GB/tok`) |
+| PCIe utilization | `N/A` | `na` | Engine offline |
+| Quantization acc. loss | `N/A` | `na` | No Q8_0+ baseline (run Kaggle script) |
+| Cost / 1M (GPU only) | `N/A` | `na` | No integrated energy samples |
+| Tokens / J (GPU only) | `N/A` | `na` | No integrated energy samples |
+
+### Known Dashboard Caveats Observed in This Run (`v0.1.2` Candidates)
+1. **Default UI preset:** top selector, `35B MoE` badge, `VRAM Budget` estimator (`4,777/6,144 MiB`), `Low system RAM headroom: 0.3 GiB left` (`23.4/23.7 GiB` est.), `Engine Comparison`, and `Launch Command` default to the `Qwen4-35B-A3B-Uncensored` preset (actual live NVML was `3,390–3,391/6,144 MiB` and `11.1/23.7 GiB` RAM).
+2. **Roofline preset fallback:** `mem_bw_util_pct` (`23.1% Est.`) and `arithmetic_intensity` (`3.53 FLOP/B Est.`) fall back to `qwen4-35b-a3b` because `MODEL_ROOFLINE_PROFILES` has no `qwen2.5:1.5b` entry yet.
+3. **Cache-hit adapter gap:** Ollama's `/v1/chat/completions` returns `usage.prompt_tokens_details.cached_tokens` (`97.39%` hit rate), not yet mapped to `cache_n` for `prefix_cache_hit_pct`.
+4. **Scraper & card labels:** `engine_online: false` / `stale` / `offload.engine: "llama_cpp"` (metrics scraper targets `llama.cpp` `/metrics`); `Benchmark Runs` shows `"No measured benchmark runs yet"` (tracks imported CSV/`llama.cpp`/sample runs; live Ollama run shows in the KPI scope bar). Slight `...` truncation appears on narrow KPI sub-lines at `1440px`.
+
+---
+
 ## Development & Tests
 
 ```bash
