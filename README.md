@@ -28,8 +28,6 @@ One local gateway, CLI, and truthful telemetry dashboard for running local LLMs 
 irm https://raw.githubusercontent.com/sumitsaini03/LeanLLM/master/install.ps1 | iex
 ```
 
-*(Note: `install.ps1` and `install.sh` are added on this branch; until merged to `master`, use the manual `pipx` command below or download the script from the repo.)*
-
 ### Linux / macOS
 
 ```bash
@@ -42,7 +40,7 @@ What the installer does automatically:
 3. Installs `leanllm[gpu]` automatically if `nvidia-smi` is detected (pass `-NoGpu` / `--no-gpu` to skip).
 4. Runs `pipx ensurepath` so `leanllm` works in every **new** terminal window.
 
-### Manual Install (`pipx` — Works Today on `v0.1.0`)
+### Manual Install (`pipx`)
 
 ```powershell
 # Step 1 (only if pipx is not on PATH yet):
@@ -51,10 +49,10 @@ python -m pipx ensurepath
 # Open a NEW terminal, then:
 
 # Step 2 (recommended for NVIDIA GPUs — includes nvidia-ml-py):
-pipx install "leanllm[gpu] @ git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.0"
+pipx install "leanllm[gpu] @ git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.1"
 
 # Or CPU / AMD / Mac (without nvidia-ml-py):
-pipx install git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.0
+pipx install git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.1
 ```
 
 ### Developer Install (Editable)
@@ -189,7 +187,7 @@ Every flag, config key, environment variable, and route below is taken directly 
 
 | Windows (`install.ps1`) | Linux/macOS (`install.sh`) | Default | Effect |
 |---|---|---|---|
-| `-Ref <tag>` | `--ref <tag>` | `v0.1.0` | Git tag, branch, or commit SHA to install |
+| `-Ref <tag>` | `--ref <tag>` | `v0.1.1` | Git tag, branch, or commit SHA to install |
 | `-Gpu` | `--gpu` | auto | Force installing `leanllm[gpu]` (`nvidia-ml-py`) |
 | `-NoGpu` | `--no-gpu` | auto | Skip `nvidia-ml-py` even if `nvidia-smi` exists |
 | `-Local` | `--local` | off | Install from the script's local repo folder instead of GitHub |

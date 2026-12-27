@@ -11,10 +11,10 @@
   irm https://raw.githubusercontent.com/sumitsaini03/LeanLLM/master/install.ps1 | iex
 
 .EXAMPLE
-  .\install.ps1 -Ref v0.1.0 -NoGpu
+  .\install.ps1 -Ref v0.1.1 -NoGpu
 #>
 param(
-    [string]$Ref = "v0.1.0",
+    [string]$Ref = "v0.1.1",
     [switch]$Gpu,
     [switch]$NoGpu,
     [switch]$Local,

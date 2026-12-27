@@ -5,10 +5,10 @@ set -euo pipefail
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/sumitsaini03/LeanLLM/master/install.sh | bash
-#   ./install.sh --ref v0.1.0 --no-gpu
+#   ./install.sh --ref v0.1.1 --no-gpu
 #   ./install.sh --local
 
-REF="v0.1.0"
+REF="v0.1.1"
 GPU_MODE="auto"   # auto | on | off
 LOCAL_MODE=0
 FORCE=0
