@@ -1569,6 +1569,36 @@ def _create_router_state(deps: DashboardDeps) -> dict[str, Any]:
     }
 
 
+def _resolve_engine_online(
+    backend_info: dict[str, Any],
+    eng: dict[str, Any],
+    last_turn: dict[str, Any] | None = None,
+) -> bool:
+    engine_alive = backend_info.get("engine_alive")
+    if isinstance(engine_alive, bool):
+        return engine_alive
+    if eng.get("status") == "online":
+        return True
+    bt = str(backend_info.get("backend_type") or "").strip().lower()
+    if bt in ("ollama", "openai") and engine_alive is None:
+        if isinstance(last_turn, dict):
+            code = last_turn.get("status_code")
+            if code in (502, 503):
+                return False
+            if last_turn.get("turn_status") == "ok" or code == 200:
+                ts_raw = last_turn.get("ts_utc") or last_turn.get("timestamp")
+                if isinstance(ts_raw, str) and ts_raw:
+                    with contextlib.suppress(ValueError):
+                        parsed = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        if (datetime.now(timezone.utc) - parsed).total_seconds() <= 120.0:
+                            return True
+        if backend_info.get("context_limit_known") is True:
+            return True
+    return False
+
+
 def _build_offload_snapshot(
     hw: dict[str, Any],
     eng: dict[str, Any],
@@ -1855,7 +1885,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         eng = eng_snapshot if eng_snapshot is not None else (getattr(store, "last_engine_metrics", None) or {})
         backend_info = _redact_dict(deps.get_backend_info() or {}, log_prompt_content=True, redact_paths=True)
         engine_alive = backend_info.get("engine_alive")
-        eng_online = engine_alive if isinstance(engine_alive, bool) else (eng.get("status") == "online")
+        eng_online = _resolve_engine_online(backend_info, eng, store.last_turn())
         active_backend_type = backend_info.get("backend_type") or _get_active_engine()
 
         scope = _select_scoped_turns(run_id=run_id, backend_type=backend_info.get("backend_type"))
@@ -2540,8 +2570,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
     async def api_offload() -> dict[str, Any]:
         eng = await _safe_engine_metrics()
         backend_info = _redact_dict(deps.get_backend_info() or {}, log_prompt_content=True, redact_paths=True)
-        engine_alive = backend_info.get("engine_alive")
-        eng_online = engine_alive if isinstance(engine_alive, bool) else (eng.get("status") == "online")
+        eng_online = _resolve_engine_online(backend_info, eng, store.last_turn())
         return _build_offload_snapshot(
             store.latest_hardware(),
             eng,

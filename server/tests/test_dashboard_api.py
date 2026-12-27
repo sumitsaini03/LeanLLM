@@ -1123,5 +1123,84 @@ def test_v012_kpi6_app_js_displays_model_name_in_scope() -> None:
     assert "payload.model_name" in src
 
 
+def test_v012_live_tag_attach_mode_ollama_online_status(tmp_path: Path) -> None:
+    # context_limit_known=True on attach Ollama (engine_alive=None) -> engine_online=True, tag="measured"
+    app_known, _d1, st1 = _make_mounted_app(
+        tmp_path / "known",
+        backend_info={
+            "backend_type": "ollama",
+            "mode": "attach",
+            "context_limit": 32768,
+            "context_limit_known": True,
+            "context_limit_source": "ollama_api_ps",
+            "engine_alive": None,
+            "count_method": "estimated_bytes_div_4",
+        },
+        engine_metrics={"status": "offline", "engine": "ollama"},
+    )
+    st1.record_turn({
+        "turn_id": "to-1",
+        "backend_type": "ollama",
+        "model": "qwen2.5:1.5b",
+        "status_code": 200,
+        "turn_status": "ok",
+        "ttft_ms": 80.0,
+        "tpot_ms": 12.0,
+        "busy_ms": 300.0,
+        "completion_tokens": 18,
+        "gpu_energy_j": 6.0,
+    })
+    with TestClient(app_known) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["engine_online"] is True
+        assert kpis["offload"]["engine_online"] is True
+        assert kpis["kpis"]["goodput"]["tag"] == "measured"
+        assert kpis["kpis"]["slo_attainment"]["tag"] == "measured"
+        assert kpis["kpis"]["tokens_per_joule"]["tag"] == "measured"
+        assert kpis["kpis"]["cost_per_1m_tokens"]["tag"] == "measured"
+
+    # Last turn 502/503 -> MUST report engine_online=False even if context_limit_known=True
+    st1.record_turn({
+        "turn_id": "to-err",
+        "backend_type": "ollama",
+        "model": "qwen2.5:1.5b",
+        "status_code": 502,
+        "turn_status": "error",
+    })
+    with TestClient(app_known) as client:
+        kpis_err = client.get("/api/kpis").json()
+        assert kpis_err["engine_online"] is False
+        assert kpis_err["kpis"]["goodput"]["tag"] == "stale"
+
+    # Recent OK turn without context_limit_known -> engine_online=True
+    app_recent, _d2, st2 = _make_mounted_app(
+        tmp_path / "recent",
+        backend_info={
+            "backend_type": "openai",
+            "mode": "attach",
+            "context_limit": None,
+            "context_limit_known": False,
+            "context_limit_source": "unknown",
+            "engine_alive": None,
+            "count_method": "estimated_bytes_div_4",
+        },
+        engine_metrics={"status": "offline", "engine": "openai"},
+    )
+    st2.record_turn({
+        "turn_id": "toa-1",
+        "backend_type": "openai",
+        "model": "qwen2.5:1.5b",
+        "status_code": 200,
+        "turn_status": "ok",
+        "ttft_ms": 90.0,
+        "tpot_ms": 14.0,
+        "busy_ms": 320.0,
+        "completion_tokens": 16,
+    })
+    with TestClient(app_recent) as client:
+        assert client.get("/api/kpis").json()["engine_online"] is True
+
+
+
 
 
