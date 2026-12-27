@@ -901,4 +901,227 @@ def test_w3_bug2_engine_online_follows_engine_alive(tmp_path: Path) -> None:
         assert client.get("/api/offload").json()["engine_online"] is False
 
 
+# ---------------------------------------------------------------------------
+# 9. v0.1.2 KPI & Perf fixes (KPI-2, KPI-4, KPI-5, KPI-6, PERF-1)
+# ---------------------------------------------------------------------------
+
+def test_v012_kpi2_energy_between_and_kpis_energy_fields(tmp_path: Path) -> None:
+    import server.dashboard_api as dapi
+
+    store = _make_isolated_store(tmp_path)
+    # No fresh power sample -> must return None (never 0)
+    empty_e = store.energy_between(100.0, 102.0)
+    assert empty_e == {"gpu_energy_j": None, "cpu_energy_j": None}
+
+    # Trapezoidal integration over 2 samples inside [100.0, 102.0]: 20W..30W over 2s = 50J GPU; 10W..10W = 20J CPU
+    store._power_ring.append((100.0, 20.0, 10.0))
+    store._power_ring.append((102.0, 30.0, 10.0))
+    res = store.energy_between(100.0, 102.0)
+    assert res["gpu_energy_j"] == pytest.approx(50.0, abs=0.01)
+    assert res["cpu_energy_j"] == pytest.approx(20.0, abs=0.01)
+
+    # Short request (< sampler interval) with fresh sample <= 2.0s of t_end_mono -> power * dt
+    short = store.energy_between(103.0, 103.5)
+    assert short["gpu_energy_j"] == pytest.approx(15.0, abs=0.01)
+    assert short["cpu_energy_j"] == pytest.approx(5.0, abs=0.01)
+
+    # Stale sample (> 2.0s from t_end_mono) -> None (never 0)
+    stale = store.energy_between(110.0, 110.5)
+    assert stale == {"gpu_energy_j": None, "cpu_energy_j": None}
+
+    # Verify /api/kpis surfaces gpu_energy_j, cpu_energy_j, tokens_per_joule, cost_per_1m_tokens
+    app, _deps, st = _make_mounted_app(
+        tmp_path / "app",
+        backend_info={
+            "backend_type": "ollama",
+            "mode": "attach",
+            "context_limit": 8192,
+            "context_limit_source": "ollama_api_ps",
+            "engine_alive": True,
+            "count_method": "estimated_bytes_div_4",
+        },
+    )
+    st.record_turn({
+        "turn_id": "t-e1",
+        "backend_type": "ollama",
+        "model": "qwen2.5:1.5b",
+        "ttft_ms": 120.0,
+        "tpot_ms": 15.0,
+        "busy_ms": 500.0,
+        "gen_ms": 380.0,
+        "completion_tokens": 25,
+        "decode_tps": 65.0,
+        "prefill_tps": 400.0,
+        "gpu_energy_j": 10.0,
+        "cpu_energy_j": 5.0,
+    })
+    with TestClient(app) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["gpu_energy_j"] == pytest.approx(10.0, abs=0.01)
+        assert kpis["cpu_energy_j"] == pytest.approx(5.0, abs=0.01)
+        assert kpis["kpis"]["tokens_per_joule"]["value"] == pytest.approx(2.5, abs=0.01)
+        assert kpis["kpis"]["cost_per_1m_tokens"]["value"] is not None
+        assert kpis["kpis"]["cost_per_1m_tokens"]["value"] > 0
+        assert dapi._roofline_profile_for_model("unknown-model-99b") == (None, None)
+
+
+def test_v012_kpi4_roofline_profiles_and_unknown_model_na(tmp_path: Path) -> None:
+    app_qwen, _d1, st1 = _make_mounted_app(
+        tmp_path / "qwen",
+        backend_info={
+            "backend_type": "ollama",
+            "mode": "attach",
+            "context_limit": 8192,
+            "context_limit_source": "ollama_api_ps",
+            "engine_alive": True,
+            "count_method": "estimated_bytes_div_4",
+        },
+    )
+    st1.record_turn({
+        "turn_id": "tq1",
+        "backend_type": "ollama",
+        "model": "qwen2.5:1.5b",
+        "decode_tps": 40.0,
+        "completion_tokens": 20,
+        "ttft_ms": 100.0,
+        "busy_ms": 600.0,
+    })
+    with TestClient(app_qwen) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["model_name"] == "qwen2.5:1.5b"
+        assert kpis["kpis"]["arithmetic_intensity"]["model_profile"] == "qwen2.5:1.5b"
+        assert kpis["kpis"]["arithmetic_intensity"]["value"] is not None
+        assert kpis["kpis"]["mem_bw_util_pct"]["value"] is not None
+        assert kpis["offload"]["engine"] == "ollama"
+
+    app_smol, _d2, st2 = _make_mounted_app(
+        tmp_path / "smol",
+        backend_info={
+            "backend_type": "ollama",
+            "mode": "attach",
+            "context_limit": 8192,
+            "context_limit_source": "ollama_api_ps",
+            "engine_alive": True,
+            "count_method": "estimated_bytes_div_4",
+        },
+    )
+    st2.record_turn({
+        "turn_id": "ts1",
+        "backend_type": "ollama",
+        "model": "smollm2:135m",
+        "decode_tps": 90.0,
+        "completion_tokens": 30,
+        "ttft_ms": 40.0,
+        "busy_ms": 370.0,
+    })
+    with TestClient(app_smol) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["model_name"] == "smollm2:135m"
+        assert kpis["kpis"]["arithmetic_intensity"]["model_profile"] == "smollm2:135m"
+        assert kpis["kpis"]["arithmetic_intensity"]["value"] is not None
+
+    # Unknown model MUST report N/A (NEVER fall back to qwen4-35b-a3b!)
+    app_unk, _d3, st3 = _make_mounted_app(
+        tmp_path / "unk",
+        backend_info={
+            "backend_type": "openai",
+            "mode": "attach",
+            "context_limit": None,
+            "context_limit_source": "unknown",
+            "engine_alive": None,
+            "count_method": "estimated_bytes_div_4",
+        },
+    )
+    st3.record_turn({
+        "turn_id": "tu1",
+        "backend_type": "openai",
+        "model": "mystery-custom-7b",
+        "decode_tps": 50.0,
+        "completion_tokens": 20,
+        "ttft_ms": 80.0,
+        "busy_ms": 480.0,
+    })
+    with TestClient(app_unk) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["model_name"] == "mystery-custom-7b"
+        assert kpis["offload"]["engine"] == "openai"
+        for tile_id in ("mem_bw_util_pct", "arithmetic_intensity"):
+            tile = kpis["kpis"][tile_id]
+            assert tile["value"] is None, f"{tile_id} must be None for unknown model"
+            assert tile["tag"] == "na"
+            assert "mystery-custom-7b" in (tile.get("reason") or "")
+
+
+def test_v012_kpi5_pcie_from_live_nvml_even_when_metrics_offline(tmp_path: Path) -> None:
+    app, _deps, store = _make_mounted_app(
+        tmp_path,
+        backend_info={
+            "backend_type": "ollama",
+            "mode": "attach",
+            "context_limit": 8192,
+            "context_limit_source": "ollama_api_ps",
+            "engine_alive": None,
+            "count_method": "estimated_bytes_div_4",
+        },
+        engine_metrics={"status": "offline", "engine": "ollama", "reason": "No Prometheus /metrics on Ollama"},
+    )
+    store._slow_cache["pcie_tx_mbs"] = 100.0
+    store._slow_cache["pcie_rx_mbs"] = 37.2
+    store._snapshot = {}
+    with TestClient(app) as client:
+        kpis = client.get("/api/kpis").json()
+        assert kpis["engine_online"] is False
+        assert kpis["backend_type"] == "ollama"
+        assert kpis["offload"]["engine"] == "ollama"
+        pcie = kpis["kpis"]["pcie_utilization"]
+        assert pcie["tag"] == "live"
+        assert pcie["value"] is not None
+        assert pcie["value"] > 0.0
+        assert pcie["tx_mbs"] == pytest.approx(100.0)
+        assert pcie["rx_mbs"] == pytest.approx(37.2)
+
+
+def test_v012_perf1_record_turn_appends_jsonl_without_full_rewrite(tmp_path: Path) -> None:
+    app, _deps, store = _make_mounted_app(tmp_path)
+    with TestClient(app) as client:
+        started = client.post(
+            "/api/runs/start",
+            json={"label": "perf1-run", "engine": "llamacpp", "model": "qwen2.5:1.5b"},
+            headers=_auth_headers(),
+        ).json()
+        run_id = started["run_id"]
+        with patch("server.dashboard_api.load_run_record", side_effect=AssertionError("O(N^2) load_run_record called")), patch(
+            "server.dashboard_api.save_run_record", side_effect=AssertionError("O(N^2) save_run_record called")
+        ):
+            store.record_turn({"turn_id": "tp-1", "model": "qwen2.5:1.5b", "completion_tokens": 10, "ttft_ms": 50.0, "busy_ms": 200.0}, run_id=run_id)
+            store.record_turn({"turn_id": "tp-2", "model": "qwen2.5:1.5b", "completion_tokens": 20, "ttft_ms": 60.0, "busy_ms": 300.0}, run_id=run_id)
+
+        sidecar = tmp_path / "runs" / f"{run_id}.turns.jsonl"
+        assert sidecar.is_file()
+        assert len(sidecar.read_text(encoding="utf-8").splitlines()) == 2
+
+        detail = client.get(f"/api/runs/{run_id}").json()
+        assert len(detail["turns"]) == 2
+        assert [t["turn_id"] for t in detail["turns"]] == ["tp-1", "tp-2"]
+
+        listed = client.get("/api/runs").json()["runs"]
+        entry = next(r for r in listed if r["run_id"] == run_id)
+        assert entry["n_turns"] == 2
+
+        finished = client.post(
+            f"/api/runs/{run_id}/finish",
+            json={"status": "finished", "wall_window_s": 1.0},
+            headers=_auth_headers(),
+        ).json()
+        assert len(finished["turns"]) == 2
+        assert finished["summary"]["n_turns"] == 2
+        assert not sidecar.exists()
+
+
+def test_v012_kpi6_app_js_displays_model_name_in_scope() -> None:
+    src = APP_JS_PATH.read_text(encoding="utf-8")
+    assert "payload.model_name" in src
+
+
+
 
