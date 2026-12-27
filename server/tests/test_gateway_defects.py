@@ -1000,3 +1000,168 @@ def test_polish_items_ps_mismatch_warn_header_ollama_err_code_and_double_cancel(
     assert len(app_cc.state.turn_log) == 1
     assert app_cc.state.turn_log[0]["turn_status"] == "cancelled"
 
+
+# ---------------------------------------------------------------------------
+# v0.1.2 KPI fixes: busy_ms/itl_p95_ms/tpot_ms, energy_between, Ollama cached_tokens
+# ---------------------------------------------------------------------------
+
+
+def test_v012_kpi1_kpi2_gateway_busy_itl_tpot_and_energy_v1_and_ollama():
+    energy_calls: list[tuple[float, float]] = []
+
+    class _EnergyStore:
+        def latest_hardware(self) -> dict[str, Any]:
+            return {}
+
+        def hardware_history(self, limit: int) -> list[dict[str, Any]]:
+            return []
+
+        def sync_info(self) -> dict[str, Any]:
+            return {"mode": "auto"}
+
+        def set_sync_mode(self, mode: str) -> dict[str, Any]:
+            return {"mode": mode}
+
+        def record_turn(self, event: dict[str, Any], *, run_id: str | None = None) -> None:
+            pass
+
+        def publish_event(self, event: dict[str, Any]) -> None:
+            pass
+
+        def last_turn(self) -> dict[str, Any] | None:
+            return None
+
+        def get_active_run_id(self) -> str | None:
+            return None
+
+        def start_sampler(self) -> None:
+            pass
+
+        def stop_sampler(self) -> None:
+            pass
+
+        def energy_between(self, t_start_mono: float, t_end_mono: float) -> dict[str, float | None]:
+            energy_calls.append((t_start_mono, t_end_mono))
+            return {"gpu_energy_j": 12.34, "cpu_energy_j": 5.67}
+
+    # OpenAI /v1/chat/completions stream & non-stream (MockTransport yields chunks with real spacing)
+    class _SpacedSSEStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"a"}}]}\n\n'
+            await asyncio.sleep(0.03)
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"b"}}]}\n\n'
+            await asyncio.sleep(0.03)
+            yield b'data: {"choices":[{"index":0,"delta":{"content":"c"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    async def _v1_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if body.get("stream"):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_SpacedSSEStream())
+        return httpx.Response(
+            200,
+            json={
+                "id": "c1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+            },
+        )
+
+    v1_client = httpx.AsyncClient(transport=httpx.MockTransport(_v1_handler), base_url=_LOCAL_URL)
+    app_v1 = create_gateway_app(
+        create_adapter("openai", _LOCAL_URL),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=v1_client,
+        telemetry_store=_EnergyStore(),
+    )
+    tc_v1 = TestClient(app_v1)
+
+    r_ns = tc_v1.post("/v1/chat/completions", headers=_AUTH, json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    assert r_ns.status_code == 200
+    t_ns = app_v1.state.turn_log[-1]
+    assert t_ns["busy_ms"] == t_ns["total_ms"] and t_ns["busy_ms"] > 0
+    assert t_ns["tpot_ms"] is None
+    assert t_ns["itl_p95_ms"] is None
+    assert t_ns["gpu_energy_j"] == 12.34
+    assert t_ns["cpu_energy_j"] == 5.67
+
+    r_st = tc_v1.post("/v1/chat/completions", headers=_AUTH, json={"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+    assert r_st.status_code == 200
+    t_st = app_v1.state.turn_log[-1]
+    assert t_st["busy_ms"] == t_st["total_ms"] and t_st["busy_ms"] > 0
+    assert t_st["itl_p95_ms"] is not None and t_st["itl_p95_ms"] >= 15.0
+    assert t_st["tpot_ms"] is not None and t_st["tpot_ms"] > 0
+    assert t_st["gpu_energy_j"] == 12.34
+    assert t_st["cpu_energy_j"] == 5.67
+    assert len(energy_calls) == 2 and all(end >= start for start, end in energy_calls)
+
+    # Ollama native /api/chat & /api/generate (stream & non-stream) + stub store without energy_between
+    up_ol = _build_ndjson_ollama_app()
+    app_ol = create_gateway_app(
+        create_adapter("ollama", _LOCAL_URL),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=_client_for(up_ol),
+        telemetry_store=_EnergyStore(),
+    )
+    tc_ol = TestClient(app_ol)
+
+    assert tc_ol.post("/api/chat", json={"model": "qwen4:35b", "stream": False, "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    to_ns = app_ol.state.turn_log[-1]
+    assert to_ns["busy_ms"] == to_ns["total_ms"] and to_ns["busy_ms"] > 0
+    assert to_ns["tpot_ms"] is None
+    assert to_ns["gpu_energy_j"] == 12.34
+    assert to_ns["cpu_energy_j"] == 5.67
+    assert to_ns["completion_tokens"] == 8
+
+    assert tc_ol.post("/api/chat", json={"model": "qwen4:35b", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    to_st = app_ol.state.turn_log[-1]
+    assert to_st["busy_ms"] == to_st["total_ms"] and to_st["busy_ms"] > 0
+    assert to_st["itl_p95_ms"] is not None
+    assert to_st["tpot_ms"] is not None and to_st["tpot_ms"] > 0
+    assert to_st["gpu_energy_j"] == 12.34
+    assert to_st["cpu_energy_j"] == 5.67
+    assert to_st["completion_tokens"] == 20
+
+    assert tc_ol.post("/api/generate", json={"model": "qwen4:35b", "prompt": "hi"}).status_code == 200
+    tg_st = app_ol.state.turn_log[-1]
+    assert tg_st["busy_ms"] == tg_st["total_ms"] and tg_st["busy_ms"] > 0
+    assert tg_st["gpu_energy_j"] == 12.34
+
+    # Stub store without energy_between degrades gracefully to None
+    app_no_e = create_gateway_app(
+        create_adapter("openai", _LOCAL_URL),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_v1_handler), base_url=_LOCAL_URL),
+    )
+    assert TestClient(app_no_e).post("/v1/chat/completions", headers=_AUTH, json={"model": "m", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    assert app_no_e.state.turn_log[-1]["gpu_energy_j"] is None
+    assert app_no_e.state.turn_log[-1]["cpu_energy_j"] is None
+
+
+def test_v012_kpi3_ollama_v1_cached_tokens():
+    ad = create_adapter("ollama", _LOCAL_URL)
+    m_hit = ad.extract_metrics(
+        {"usage": {"prompt_tokens": 120, "completion_tokens": 16, "prompt_tokens_details": {"cached_tokens": 96}}},
+        ttft_ms=50.0,
+        itl_ms=10.0,
+        total_ms=200.0,
+        route="/v1/chat/completions",
+    )
+    assert m_hit["cached_prompt_tokens"]["available"] is True
+    assert m_hit["cached_prompt_tokens"]["value"] == 96
+    assert m_hit["prefill_tps"]["available"] is False
+    assert m_hit["decode_tps"]["available"] is False
+
+    m_miss = ad.extract_metrics(
+        {"usage": {"prompt_tokens": 120, "completion_tokens": 16}},
+        ttft_ms=50.0,
+        itl_ms=10.0,
+        total_ms=200.0,
+        route="/v1/chat/completions",
+    )
+    assert m_miss["cached_prompt_tokens"]["available"] is False
+    assert m_miss["cached_prompt_tokens"]["display"] == "N/A"
+    assert m_miss["cached_prompt_tokens"]["reason"]
+
+

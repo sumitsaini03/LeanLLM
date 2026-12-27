@@ -43,6 +43,7 @@ from server.adapters import (
     extract_reserved_output_tokens,
     inspect_chat_response_reliability,
 )
+from server.metrics_core import nearest_rank_percentile
 from server.security import GatewaySecurityConfig, redact_turn_for_log, sanitize_error_text
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -555,6 +556,43 @@ def create_gateway_app(
                 pub(evt)
             except Exception:
                 pass
+
+    def _sample_energy(t_start_mono: float, t_end_mono: float) -> dict[str, float | None]:
+        if store is None:
+            return {"gpu_energy_j": None, "cpu_energy_j": None}
+        fn = getattr(store, "energy_between", None)
+        if not callable(fn):
+            return {"gpu_energy_j": None, "cpu_energy_j": None}
+        try:
+            res = fn(t_start_mono, t_end_mono)
+        except Exception:
+            return {"gpu_energy_j": None, "cpu_energy_j": None}
+        if not isinstance(res, dict):
+            return {"gpu_energy_j": None, "cpu_energy_j": None}
+        return {
+            "gpu_energy_j": res.get("gpu_energy_j"),
+            "cpu_energy_j": res.get("cpu_energy_j"),
+        }
+
+    def _stream_itl_stats(
+        itl_samples_ms: list[float],
+        gen_ms: float | None,
+        completion_tokens: Any,
+    ) -> tuple[float | None, float | None, float | None]:
+        itl_ms = round(sum(itl_samples_ms) / len(itl_samples_ms), 3) if itl_samples_ms else None
+        p95_raw = nearest_rank_percentile(itl_samples_ms, 95.0) if itl_samples_ms else None
+        itl_p95_ms = round(float(p95_raw), 3) if p95_raw is not None else None
+        if (
+            gen_ms is not None
+            and gen_ms > 0
+            and isinstance(completion_tokens, int)
+            and not isinstance(completion_tokens, bool)
+            and completion_tokens > 1
+        ):
+            tpot_ms = round(gen_ms / max(1, completion_tokens), 3)
+        else:
+            tpot_ms = itl_ms
+        return itl_ms, itl_p95_ms, tpot_ms
 
     def _record_turn(entry: dict[str, Any], *, run_id: str | None = None) -> dict[str, Any]:
         ts_val = entry.get("turn_status", "ok")
@@ -1398,7 +1436,9 @@ def create_gateway_app(
                 return err_resp
 
             assert resp is not None
-            total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            t_end = time.perf_counter()
+            total_ms = round((t_end - t0) * 1000.0, 3)
+            energy = _sample_energy(t0, t_end)
             metrics = adapter.extract_metrics(
                 data, ttft_ms=total_ms if resp.status_code == 200 else None, itl_ms=None, total_ms=total_ms, route="/v1/chat/completions"
             )
@@ -1408,6 +1448,7 @@ def create_gateway_app(
             reply_text = msg_obj.get("content") if isinstance(msg_obj, dict) else None
             reasoning_text = msg_obj.get("reasoning_content") if isinstance(msg_obj, dict) else None
             turn_status = "ok" if resp.status_code == 200 else "error"
+            busy_ms = total_ms if (turn_status == "ok" and total_ms > 0) else None
             rec = _record_turn(
                 {
                     "turn_id": turn_id,
@@ -1420,9 +1461,14 @@ def create_gateway_app(
                     "error_code": None if resp.status_code == 200 else "upstream_http_error",
                     "ttft_ms": total_ms if resp.status_code == 200 else None,
                     "itl_ms": None,
+                    "itl_p95_ms": None,
+                    "tpot_ms": None,
                     "itl_samples_ms": [],
                     "gen_ms": None,
                     "total_ms": total_ms,
+                    "busy_ms": busy_ms,
+                    "gpu_energy_j": energy["gpu_energy_j"],
+                    "cpu_energy_j": energy["cpu_energy_j"],
                     "prompt_tokens": (metrics["prompt_tokens"]["value"] if metrics["prompt_tokens"]["available"] else prompt_tok_count),
                     "prompt_tokens_count_method": count_method,
                     "prompt_tokens_estimated": count_estimated,
@@ -1565,16 +1611,21 @@ def create_gateway_app(
                 total_ms = round((t_end - t0) * 1000.0, 3)
                 ttft_ms = round((parser.first_token_ts - t0) * 1000.0, 3) if parser.first_token_ts is not None else None
                 gen_ms = round((t_end - parser.first_token_ts) * 1000.0, 3) if parser.first_token_ts is not None else None
-                itl_ms = (
-                    round(sum(parser.itl_samples_ms) / len(parser.itl_samples_ms), 3)
-                    if parser.itl_samples_ms
-                    else None
-                )
+                energy = _sample_energy(t0, t_end)
                 assembled, meta = parser.assembled_response()
                 reliability = inspect_chat_response_reliability(
                     assembled, incomplete_stream=bool(meta["incomplete_stream"]) and turn_status == "ok"
                 )
                 app.state.last_reliability = reliability
+                metrics_preview = adapter.extract_metrics(
+                    meta["metrics_body"],
+                    ttft_ms=ttft_ms,
+                    itl_ms=None,
+                    total_ms=total_ms,
+                    route="/v1/chat/completions",
+                )
+                comp_tok = metrics_preview["completion_tokens"]["value"]
+                itl_ms, itl_p95_ms, tpot_ms = _stream_itl_stats(parser.itl_samples_ms, gen_ms, comp_tok)
                 metrics = adapter.extract_metrics(
                     meta["metrics_body"],
                     ttft_ms=ttft_ms,
@@ -1582,6 +1633,7 @@ def create_gateway_app(
                     total_ms=total_ms,
                     route="/v1/chat/completions",
                 )
+                busy_ms = total_ms if (turn_status == "ok" and total_ms > 0) else None
                 rec = _record_turn(
                     {
                         "turn_id": turn_id,
@@ -1594,9 +1646,14 @@ def create_gateway_app(
                         "error_detail": error_detail,
                         "ttft_ms": ttft_ms,
                         "itl_ms": itl_ms,
+                        "itl_p95_ms": itl_p95_ms,
+                        "tpot_ms": tpot_ms,
                         "itl_samples_ms": parser.itl_samples_ms,
                         "gen_ms": gen_ms,
                         "total_ms": total_ms,
+                        "busy_ms": busy_ms,
+                        "gpu_energy_j": energy["gpu_energy_j"],
+                        "cpu_energy_j": energy["cpu_energy_j"],
                         "prompt_tokens": (metrics["prompt_tokens"]["value"] if metrics["prompt_tokens"]["available"] else prompt_tok_count),
                         "prompt_tokens_count_method": count_method,
                         "prompt_tokens_estimated": count_estimated,
@@ -1763,7 +1820,9 @@ def create_gateway_app(
                     run_id=run_id,
                 )
                 return _upstream_error_response(exc)
-            total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            t_end = time.perf_counter()
+            total_ms = round((t_end - t0) * 1000.0, 3)
+            energy = _sample_energy(t0, t_end)
             data = None
             if r.status_code == 200:
                 try:
@@ -1771,19 +1830,33 @@ def create_gateway_app(
                 except Exception:
                     data = None
             metrics = adapter.extract_metrics(data, ttft_ms=total_ms if r.status_code == 200 else None, itl_ms=None, total_ms=total_ms, route=route)
+            turn_status = "ok" if r.status_code == 200 else "error"
+            busy_ms = total_ms if (turn_status == "ok" and total_ms > 0) else None
             _record_turn(
                 {
                     "turn_id": turn_id,
                     "route": route,
                     "model": model_name,
                     "stream": False,
-                    "turn_status": "ok" if r.status_code == 200 else "error",
+                    "turn_status": turn_status,
                     "status_code": r.status_code,
                     "retry_after": r.headers.get("retry-after"),
                     "error_code": None if r.status_code == 200 else "upstream_http_error",
                     "context_warning": ollama_ctx_warning,
                     "ttft_ms": total_ms if r.status_code == 200 else None,
+                    "itl_ms": None,
+                    "itl_p95_ms": None,
+                    "tpot_ms": None,
+                    "gen_ms": None,
                     "total_ms": total_ms,
+                    "busy_ms": busy_ms,
+                    "gpu_energy_j": energy["gpu_energy_j"],
+                    "cpu_energy_j": energy["cpu_energy_j"],
+                    "prompt_tokens": metrics["prompt_tokens"]["value"],
+                    "completion_tokens": metrics["completion_tokens"]["value"],
+                    "cache_n": metrics["cached_prompt_tokens"]["value"],
+                    "prefill_tps": metrics["prefill_tps"]["value"],
+                    "decode_tps": metrics["decode_tps"]["value"],
                     "metrics": metrics,
                 },
                 run_id=run_id,
@@ -1876,17 +1949,20 @@ def create_gateway_app(
                 parser.finish(t_end)
                 total_ms = round((t_end - t0) * 1000.0, 3)
                 ttft_ms = round((parser.first_token_ts - t0) * 1000.0, 3) if parser.first_token_ts is not None else None
-                itl_ms = (
-                    round(sum(parser.itl_samples_ms) / len(parser.itl_samples_ms), 3)
-                    if parser.itl_samples_ms
-                    else None
+                gen_ms = round((t_end - parser.first_token_ts) * 1000.0, 3) if parser.first_token_ts is not None else None
+                energy = _sample_energy(t0, t_end)
+                metrics_preview = adapter.extract_metrics(
+                    parser.last_json, ttft_ms=ttft_ms, itl_ms=None, total_ms=total_ms, route=route
                 )
+                comp_tok = metrics_preview["completion_tokens"]["value"]
+                itl_ms, itl_p95_ms, tpot_ms = _stream_itl_stats(parser.itl_samples_ms, gen_ms, comp_tok)
                 metrics = adapter.extract_metrics(
                     parser.last_json, ttft_ms=ttft_ms, itl_ms=itl_ms, total_ms=total_ms, route=route
                 )
                 truncated = parser.done_reason == "length" or (
                     turn_status == "ok" and parser.first_token_ts is not None and not parser.done
                 )
+                busy_ms = total_ms if (turn_status == "ok" and total_ms > 0) else None
                 _record_turn(
                     {
                         "turn_id": turn_id,
@@ -1899,8 +1975,19 @@ def create_gateway_app(
                         "error_detail": error_detail,
                         "ttft_ms": ttft_ms,
                         "itl_ms": itl_ms,
+                        "itl_p95_ms": itl_p95_ms,
+                        "tpot_ms": tpot_ms,
                         "itl_samples_ms": parser.itl_samples_ms,
+                        "gen_ms": gen_ms,
                         "total_ms": total_ms,
+                        "busy_ms": busy_ms,
+                        "gpu_energy_j": energy["gpu_energy_j"],
+                        "cpu_energy_j": energy["cpu_energy_j"],
+                        "prompt_tokens": metrics["prompt_tokens"]["value"],
+                        "completion_tokens": metrics["completion_tokens"]["value"],
+                        "cache_n": metrics["cached_prompt_tokens"]["value"],
+                        "prefill_tps": metrics["prefill_tps"]["value"],
+                        "decode_tps": metrics["decode_tps"]["value"],
                         "finish_reason": parser.done_reason,
                         "truncated": truncated,
                         "truncation_reason": "length" if parser.done_reason == "length" else ("incomplete_stream" if truncated else None),
