@@ -1266,4 +1266,57 @@ def test_v012_cache1_prompt_n_populated_for_prefix_hit_pct():
     assert app_lc.state.turn_log[-1]["cache_n"] == 1024
 
 
+def test_v012_cache1b_ollama_total_prompt_n_not_double_counted():
+    from server.metrics_core import summarize_run_turns
+
+    # Ollama 0.40.2 /v1/chat/completions sends timings.prompt_n == total prompt_tokens (1334), not uncached delta (36)
+    async def _ol0402_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path in ("/api/ps", "/api/tags"):
+            return httpx.Response(200, json={"models": []})
+        return httpx.Response(
+            200,
+            json={
+                "id": "ol-1",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1334, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 1298}},
+                "timings": {"prompt_n": 1334, "predicted_n": 8},
+            },
+        )
+
+    app_ol = create_gateway_app(
+        create_adapter("ollama", _LOCAL_URL),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ol0402_handler), base_url=_LOCAL_URL),
+    )
+    assert TestClient(app_ol).post("/v1/chat/completions", headers=_AUTH, json={"model": "qwen2.5:1.5b", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    rec = app_ol.state.turn_log[-1]
+    assert rec["cache_n"] == 1298
+    assert rec["prompt_n"] == 36
+    assert summarize_run_turns([rec])["prefix_cache_hit_pct"] == 97.3
+
+    # llama.cpp sends uncached timings.prompt_n=36 alongside prompt_tokens=1334, cache_n=1298 -> keep 36
+    async def _lc_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/props":
+            return httpx.Response(404, json={})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1334, "completion_tokens": 8},
+                "timings": {"prompt_n": 36, "cache_n": 1298, "predicted_n": 8},
+            },
+        )
+
+    app_lc = create_gateway_app(
+        create_adapter("llamacpp", _LOCAL_URL, mode="managed"),
+        GatewaySecurityConfig(gateway_token=_GW_TOK),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_lc_handler), base_url=_LOCAL_URL),
+    )
+    assert TestClient(app_lc).post("/v1/chat/completions", headers=_AUTH, json={"model": "m", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    assert app_lc.state.turn_log[-1]["prompt_n"] == 36
+    assert app_lc.state.turn_log[-1]["cache_n"] == 1298
+
+
+
 

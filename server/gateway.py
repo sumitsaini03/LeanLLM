@@ -575,18 +575,17 @@ def create_gateway_app(
         }
 
     def _resolve_prompt_n(body: dict[str, Any] | None, prompt_tokens: Any, cache_n: Any) -> int | None:
+        has_pt = isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool)
+        has_cn = isinstance(cache_n, int) and not isinstance(cache_n, bool)
         if isinstance(body, dict):
             timings = body.get("timings")
             if isinstance(timings, dict):
                 pn = timings.get("prompt_n")
                 if isinstance(pn, int) and not isinstance(pn, bool):
+                    if has_pt and has_cn and pn + cache_n > prompt_tokens:
+                        return max(0, prompt_tokens - cache_n)
                     return pn
-        if (
-            isinstance(prompt_tokens, int)
-            and not isinstance(prompt_tokens, bool)
-            and isinstance(cache_n, int)
-            and not isinstance(cache_n, bool)
-        ):
+        if has_pt and has_cn:
             return max(0, prompt_tokens - cache_n)
         return None
 
