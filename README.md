@@ -26,11 +26,11 @@ curl -fsSL https://raw.githubusercontent.com/sumitsaini03/LeanLLM/master/install
 
 ```bash
 # Manual (pipx) / Developer (editable)
-pipx install "leanllm[gpu] @ git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.1"
+pipx install "leanllm[gpu] @ git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.2"
 pip install -e ".[dev,gpu]"
 ```
 
-Installer flags: `-Ref`/`--ref <tag>` (`v0.1.1`), `-Gpu`/`--gpu`, `-NoGpu`/`--no-gpu`, `-Local`/`--local`, `-Force`/`--force`, `-DryRun`/`--dry-run`.
+Installer flags: `-Ref`/`--ref <tag>` (`v0.1.2`), `-Gpu`/`--gpu`, `-NoGpu`/`--no-gpu`, `-Local`/`--local`, `-Force`/`--force`, `-DryRun`/`--dry-run`.
 
 ---
 
