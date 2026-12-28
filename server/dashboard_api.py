@@ -67,6 +67,7 @@ from server.metrics_core import (
     SLO_PROFILES,
     SYS_RAM_PEAK_BW_GBS,
     compare_run_summaries,
+    integrate_energy_joules,
     list_run_records,
     load_run_record,
     make_run_id,
@@ -104,6 +105,20 @@ MODEL_ROOFLINE_PROFILES: dict[str, dict[str, float]] = {
         "gpu_bytes_per_tok_gb": 0.42,
         "ram_bytes_per_tok_gb": 0.0,
         "total_bytes_per_tok_gb": 0.42,
+    },
+    "qwen2.5:1.5b": {
+        # Est. 1.54B dense params, Q4_K_M ~0.99 GB GPU-resident weights
+        "active_params_b": 1.54,
+        "gpu_bytes_per_tok_gb": 0.99,
+        "ram_bytes_per_tok_gb": 0.0,
+        "total_bytes_per_tok_gb": 0.99,
+    },
+    "smollm2:135m": {
+        # Est. 0.135B dense params, F16 ~0.27 GB GPU-resident weights (Ollama default tag)
+        "active_params_b": 0.135,
+        "gpu_bytes_per_tok_gb": 0.27,
+        "ram_bytes_per_tok_gb": 0.0,
+        "total_bytes_per_tok_gb": 0.27,
     },
 }
 
@@ -756,8 +771,37 @@ class DashboardTelemetryStore:
         }
         self._snapshot: dict[str, Any] = {}
         self._ring: collections.deque[dict[str, Any]] = collections.deque(maxlen=ring_size)
+        self._power_ring: collections.deque[tuple[float, float | None, float | None]] = collections.deque(maxlen=3600)
 
     # --- TelemetryStore Protocol methods ---
+
+    def energy_between(self, t_start_mono: float, t_end_mono: float) -> dict[str, float | None]:
+        """Integrate real sampled GPU/CPU power (W) over [t_start_mono, t_end_mono] into joules.
+
+        Returns None (never 0) when no fresh real sample exists within <= 2.0 s of t_end_mono.
+        """
+        dt = float(t_end_mono) - float(t_start_mono)
+        if not math.isfinite(dt) or dt <= 0.0:
+            return {"gpu_energy_j": None, "cpu_energy_j": None}
+        with self._state_lock:
+            samples = list(self._power_ring)
+
+        def _integrate(channel_idx: int) -> float | None:
+            pts = [(ts, row[channel_idx]) for row in samples for ts in (row[0],) if row[channel_idx] is not None and row[channel_idx] >= 0.0]
+            if not pts:
+                return None
+            in_win = [(ts, float(val)) for ts, val in pts if t_start_mono <= ts <= t_end_mono]
+            if len(in_win) >= 2:
+                return integrate_energy_joules(in_win)
+            # Short request fallback: freshest real reading within <= 2.0 s of t_end_mono
+            fresh = [p for p in pts if abs(float(t_end_mono) - p[0]) <= 2.0]
+            if not fresh:
+                return None
+            # Prefer samples at or before t_end_mono, closest to t_end_mono
+            chosen = min(fresh, key=lambda p: (0 if p[0] <= t_end_mono else 1, abs(float(t_end_mono) - p[0])))
+            return round(float(chosen[1]) * dt, 4)
+
+        return {"gpu_energy_j": _integrate(1), "cpu_energy_j": _integrate(2)}
 
     def latest_hardware(self) -> dict[str, Any]:
         if not self._snapshot:
@@ -821,11 +865,11 @@ class DashboardTelemetryStore:
                 with self.turns_jsonl_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(safe_event, separators=(",", ":")) + "\n")
             if target_run and _SAFE_RUN_ID_RE.match(str(target_run)):
+                sidecar = _run_turns_jsonl_path(self.runs_dir, str(target_run))
                 with self._runs_lock:
-                    rec = load_run_record(self.runs_dir, str(target_run))
-                    if rec is not None:
-                        rec.setdefault("turns", []).append(safe_event)
-                        save_run_record(self.runs_dir, rec)
+                    sidecar.parent.mkdir(parents=True, exist_ok=True)
+                    with sidecar.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(safe_event, separators=(",", ":")) + "\n")
 
         self.publish_event({"type": "turn_done", **safe_event})
 
@@ -1292,6 +1336,14 @@ class DashboardTelemetryStore:
                 "disk_read_mbs": snap.get("disk_read_mbs"),
                 "disk_write_mbs": snap.get("disk_write_mbs"),
             })
+            gpu_pw = snap.get("gpu_power_w")
+            cpu_pw = snap.get("cpu_power_w")
+            if gpu_pw is not None or cpu_pw is not None:
+                self._power_ring.append((
+                    time.perf_counter(),
+                    float(gpu_pw) if gpu_pw is not None else None,
+                    float(cpu_pw) if cpu_pw is not None else None,
+                ))
         if self.has_ws_clients():
             self._schedule_ws_broadcast(json.dumps({"type": "hw", "data": snap}, separators=(",", ":")))
 
@@ -1425,11 +1477,77 @@ class _FallbackPubSub:
                     self._ws.discard(ws)
 
 
-def _roofline_profile_for_model(model_name: str | None) -> tuple[str, dict[str, float]]:
-    low = (model_name or "").lower()
-    if "qwen3-0.6b" in low or "0.6b" in low:
+def _run_turns_jsonl_path(runs_dir: Path, run_id: str) -> Path:
+    return runs_dir / f"{Path(run_id).name}.turns.jsonl"
+
+
+def _merge_sidecar_turns(runs_dir: Path, rec: dict[str, Any]) -> dict[str, Any]:
+    run_id = rec.get("run_id")
+    if not run_id:
+        return rec
+    sidecar = _run_turns_jsonl_path(runs_dir, str(run_id))
+    if not sidecar.is_file():
+        return rec
+    merged = list(rec.get("turns") or [])
+    seen_ids: set[str] = {str(t["turn_id"]) for t in merged if isinstance(t, dict) and t.get("turn_id")}
+    try:
+        lines = sidecar.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return rec
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            turn = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(turn, dict):
+            continue
+        tid = turn.get("turn_id")
+        if tid:
+            tid_s = str(tid)
+            if tid_s in seen_ids:
+                continue
+            seen_ids.add(tid_s)
+        merged.append(turn)
+    out = dict(rec)
+    out["turns"] = merged
+    return out
+
+
+def _load_run_with_turns(runs_dir: Path, run_id: str) -> dict[str, Any] | None:
+    rec = load_run_record(runs_dir, run_id)
+    if rec is None:
+        return None
+    return _merge_sidecar_turns(runs_dir, rec)
+
+
+def _list_runs_with_turns(runs_dir: Path) -> list[dict[str, Any]]:
+    return [_merge_sidecar_turns(runs_dir, rec) for rec in list_run_records(runs_dir)]
+
+
+def _clear_sidecar_turns(runs_dir: Path, run_id: str) -> None:
+    sidecar = _run_turns_jsonl_path(runs_dir, run_id)
+    with contextlib.suppress(OSError):
+        if sidecar.is_file():
+            sidecar.unlink()
+
+
+def _roofline_profile_for_model(model_name: str | None) -> tuple[str | None, dict[str, float] | None]:
+    raw = (model_name or "").strip()
+    if not raw:
+        return None, None
+    canon = raw.lower().replace("_", "-").replace(":", "-")
+    if "qwen4-35b-a3b" in canon or ("qwen4" in canon and "35b" in canon):
+        return "qwen4-35b-a3b", MODEL_ROOFLINE_PROFILES["qwen4-35b-a3b"]
+    if "qwen3-0.6b" in canon or "0.6b" in canon:
         return "qwen3-0.6b", MODEL_ROOFLINE_PROFILES["qwen3-0.6b"]
-    return "qwen4-35b-a3b", MODEL_ROOFLINE_PROFILES["qwen4-35b-a3b"]
+    if "qwen2.5-1.5b" in canon:
+        return "qwen2.5:1.5b", MODEL_ROOFLINE_PROFILES["qwen2.5:1.5b"]
+    if "smollm2-135m" in canon:
+        return "smollm2:135m", MODEL_ROOFLINE_PROFILES["smollm2:135m"]
+    return None, None
 
 
 def _create_router_state(deps: DashboardDeps) -> dict[str, Any]:
@@ -1449,6 +1567,36 @@ def _create_router_state(deps: DashboardDeps) -> dict[str, Any]:
         "preemption_base_ts": None,
         "pubsub": _FallbackPubSub(),
     }
+
+
+def _resolve_engine_online(
+    backend_info: dict[str, Any],
+    eng: dict[str, Any],
+    last_turn: dict[str, Any] | None = None,
+) -> bool:
+    engine_alive = backend_info.get("engine_alive")
+    if isinstance(engine_alive, bool):
+        return engine_alive
+    if eng.get("status") == "online":
+        return True
+    bt = str(backend_info.get("backend_type") or "").strip().lower()
+    if bt in ("ollama", "openai") and engine_alive is None:
+        if isinstance(last_turn, dict):
+            code = last_turn.get("status_code")
+            if code in (502, 503):
+                return False
+            if last_turn.get("turn_status") == "ok" or code == 200:
+                ts_raw = last_turn.get("ts_utc") or last_turn.get("timestamp")
+                if isinstance(ts_raw, str) and ts_raw:
+                    with contextlib.suppress(ValueError):
+                        parsed = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        if (datetime.now(timezone.utc) - parsed).total_seconds() <= 120.0:
+                            return True
+        if backend_info.get("context_limit_known") is True:
+            return True
+    return False
 
 
 def _build_offload_snapshot(
@@ -1602,10 +1750,14 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
             }
         return {"status": "offline", "engine": _get_active_engine(), "reason": "No metrics returned"}
 
-    def _select_scoped_turns(run_id: str | None = None) -> dict[str, Any]:
+    def _select_scoped_turns(
+        run_id: str | None = None,
+        *,
+        backend_type: str | None = None,
+    ) -> dict[str, Any]:
         runs_dir = _get_runs_dir()
         if run_id:
-            rec = load_run_record(runs_dir, run_id)
+            rec = _load_run_with_turns(runs_dir, run_id)
             if rec is not None:
                 return {
                     "run_id": rec.get("run_id"),
@@ -1621,7 +1773,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
 
         active_id = _get_active_run_id()
         if active_id:
-            rec = load_run_record(runs_dir, active_id)
+            rec = _load_run_with_turns(runs_dir, active_id)
             if rec is not None:
                 return {
                     "run_id": rec.get("run_id"),
@@ -1637,12 +1789,27 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
 
         session_turns = _get_session_turns()
         if session_turns:
-            eng_label = ENGINE_LABELS.get(_get_active_engine(), _get_active_engine())
-            matching = [t for t in session_turns if t.get("engine") == eng_label]
+            active_eng = _get_active_engine()
+            eng_label = ENGINE_LABELS.get(active_eng, active_eng)
+            bt_low = (backend_type or "").strip().lower()
+
+            def _turn_matches(t: dict[str, Any]) -> bool:
+                t_bt = str(t.get("backend_type") or "").strip().lower()
+                t_eng = str(t.get("engine") or "").strip()
+                if bt_low and t_bt:
+                    return t_bt == bt_low
+                if t_eng:
+                    return t_eng == eng_label or t_eng.lower() == bt_low or t_eng.lower() == active_eng
+                return True
+
+            matching = [t for t in session_turns if _turn_matches(t)]
             if matching:
                 latest = matching[-1]
-                sig = (latest.get("engine"), latest.get("model"), latest.get("quant"), latest.get("kv"))
-                scoped = [t for t in matching if (t.get("engine"), t.get("model"), t.get("quant"), t.get("kv")) == sig]
+                sig = (latest.get("engine") or latest.get("backend_type"), latest.get("model"), latest.get("quant"), latest.get("kv"))
+                scoped = [
+                    t for t in matching
+                    if (t.get("engine") or t.get("backend_type"), t.get("model"), t.get("quant"), t.get("kv")) == sig
+                ]
                 return {
                     "run_id": None,
                     "label": f"Session ({sig[1] or eng_label})",
@@ -1655,7 +1822,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                     "status": "session",
                 }
 
-        for rec in list_run_records(runs_dir):
+        for rec in _list_runs_with_turns(runs_dir):
             if rec.get("turns"):
                 return {
                     "run_id": rec.get("run_id"),
@@ -1718,9 +1885,10 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         eng = eng_snapshot if eng_snapshot is not None else (getattr(store, "last_engine_metrics", None) or {})
         backend_info = _redact_dict(deps.get_backend_info() or {}, log_prompt_content=True, redact_paths=True)
         engine_alive = backend_info.get("engine_alive")
-        eng_online = engine_alive if isinstance(engine_alive, bool) else (eng.get("status") == "online")
+        eng_online = _resolve_engine_online(backend_info, eng, store.last_turn())
+        active_backend_type = backend_info.get("backend_type") or _get_active_engine()
 
-        scope = _select_scoped_turns(run_id=run_id)
+        scope = _select_scoped_turns(run_id=run_id, backend_type=backend_info.get("backend_type"))
         turns = scope["turns"]
         is_legacy = bool(scope["is_legacy"])
         fp = scope["fingerprint"] or {}
@@ -1952,30 +2120,6 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                     "timestamp": now_iso,
                 }
 
-            ptx = hw.get("pcie_tx_mbs")
-            prx = hw.get("pcie_rx_mbs")
-            if ptx is not None or prx is not None:
-                pcie_total_mbs = round((ptx or 0.0) + (prx or 0.0), 2)
-                pcie_kpi: dict[str, Any] = {
-                    "value": round(min(100.0, (pcie_total_mbs / (PCIE_MEASURED_PROBE_GBS * 1024.0)) * 100.0), 2),
-                    "unit": "%",
-                    "tag": "live",
-                    "sub": f"{pcie_total_mbs:.1f} MB/s / {PCIE_MEASURED_PROBE_GBS} GB/s",
-                    "tx_mbs": ptx,
-                    "rx_mbs": prx,
-                    "n": 1,
-                    "timestamp": hw_ts,
-                }
-            else:
-                pcie_kpi = {
-                    "value": None,
-                    "unit": "%",
-                    "tag": "na",
-                    "sub": "NVML PCIe counter unavailable",
-                    "reason": "NVML PCIe counter unavailable",
-                    "n": 0,
-                    "timestamp": hw_ts,
-                }
         else:
             rstate["preemption_base"] = None
             rstate["preemption_base_ts"] = None
@@ -1992,7 +2136,32 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                 "timestamp": now_iso,
             }
             kv_kpi = {"value": None, "unit": "%", "tag": "na", "sub": "Engine offline", "reason": "Engine offline", "n": 0, "timestamp": now_iso}
-            pcie_kpi = {"value": None, "unit": "%", "tag": "na", "sub": "Engine offline", "reason": "Engine offline", "n": 0, "timestamp": hw_ts}
+
+        # PCIe utilization comes directly from live NVML TX/RX even when /metrics scraper is offline (e.g. Ollama)
+        ptx = hw.get("pcie_tx_mbs")
+        prx = hw.get("pcie_rx_mbs")
+        if ptx is not None or prx is not None:
+            pcie_total_mbs = round((ptx or 0.0) + (prx or 0.0), 2)
+            pcie_kpi = {
+                "value": round(min(100.0, (pcie_total_mbs / (PCIE_MEASURED_PROBE_GBS * 1024.0)) * 100.0), 2),
+                "unit": "%",
+                "tag": "live",
+                "sub": f"{pcie_total_mbs:.1f} MB/s / {PCIE_MEASURED_PROBE_GBS} GB/s",
+                "tx_mbs": ptx,
+                "rx_mbs": prx,
+                "n": 1,
+                "timestamp": hw_ts,
+            }
+        else:
+            pcie_kpi = {
+                "value": None,
+                "unit": "%",
+                "tag": "na",
+                "sub": "NVML PCIe counter unavailable",
+                "reason": "NVML PCIe counter unavailable",
+                "n": 0,
+                "timestamp": hw_ts,
+            }
 
         live_pre = eng.get("prefill_tps") if eng_online else None
         live_dec = eng.get("decode_tps") if eng_online else None
@@ -2064,7 +2233,11 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
             }
 
         eng_cfg = _get_engine_config()
-        active_model = fp.get("model") or eng_cfg.get("model")
+        latest_turn_model = next(
+            (str(t["model"]) for t in reversed(turns) if isinstance(t, dict) and t.get("model")),
+            None,
+        )
+        active_model = fp.get("model") or latest_turn_model or eng_cfg.get("model") or backend_info.get("model")
         active_quant = fp.get("quant") or eng_cfg.get("quant")
         quant_loss = read_baseline_quant_loss(
             _get_baselines_path(), active_model=active_model, active_quant=active_quant
@@ -2081,50 +2254,88 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         }
 
         profile_name, rprof = _roofline_profile_for_model(active_model)
-        gpu_bw_gbs = ram_bw_gbs = gpu_bw_pct = ram_bw_pct = None
-        if eff_dec and eff_dec > 0:
-            gpu_bw_gbs = round(float(eff_dec) * rprof["gpu_bytes_per_tok_gb"], 2)
-            ram_bw_gbs = round(float(eff_dec) * rprof["ram_bytes_per_tok_gb"], 2)
-            gpu_bw_pct = round(min(100.0, (gpu_bw_gbs / GPU_PEAK_MEM_BW_GBS) * 100.0), 1)
-            ram_bw_pct = round(min(100.0, (ram_bw_gbs / SYS_RAM_PEAK_BW_GBS) * 100.0), 1) if rprof["ram_bytes_per_tok_gb"] > 0 else 0.0
-        bw_sub = (
-            f"GPU {gpu_bw_gbs}/{GPU_PEAK_MEM_BW_GBS} GB/s · RAM {ram_bw_gbs}/{SYS_RAM_PEAK_BW_GBS} GB/s"
-            if gpu_bw_gbs is not None
-            else f"GPU peak {GPU_PEAK_MEM_BW_GBS} GB/s · DDR5 {SYS_RAM_PEAK_BW_GBS} GB/s"
-        )
-        mem_bw_kpi: dict[str, Any] = {
-            "value": gpu_bw_pct,
-            "unit": "%",
-            "tag": "estimated" if gpu_bw_pct is not None else "na",
-            "sub": bw_sub,
-            "gpu_bw_pct": gpu_bw_pct,
-            "gpu_est_gbs": gpu_bw_gbs,
-            "gpu_peak_gbs": GPU_PEAK_MEM_BW_GBS,
-            "ram_bw_pct": ram_bw_pct,
-            "ram_est_gbs": ram_bw_gbs,
-            "ram_peak_gbs": SYS_RAM_PEAK_BW_GBS,
-            "nvml_mem_ctrl_pct": hw.get("mem_ctrl_util_pct") if eng_online else None,
-            "n": n_turns,
-            "timestamp": scope_ts,
-            **({"reason": "No decode throughput in scope"} if gpu_bw_pct is None else {}),
-        }
+        if rprof is None:
+            no_prof_reason = (
+                f"No roofline profile for model '{active_model}'"
+                if active_model
+                else "No active model reported"
+            )
+            mem_bw_kpi: dict[str, Any] = {
+                "value": None,
+                "unit": "%",
+                "tag": "na",
+                "sub": no_prof_reason,
+                "reason": no_prof_reason,
+                "gpu_bw_pct": None,
+                "gpu_est_gbs": None,
+                "gpu_peak_gbs": GPU_PEAK_MEM_BW_GBS,
+                "ram_bw_pct": None,
+                "ram_est_gbs": None,
+                "ram_peak_gbs": SYS_RAM_PEAK_BW_GBS,
+                "nvml_mem_ctrl_pct": hw.get("mem_ctrl_util_pct") if eng_online else None,
+                "n": n_turns,
+                "timestamp": scope_ts,
+            }
+            ai_kpi: dict[str, Any] = {
+                "value": None,
+                "unit": "FLOP/B",
+                "tag": "na",
+                "sub": no_prof_reason,
+                "reason": no_prof_reason,
+                "formula": None,
+                "model_profile": None,
+                "dense_peak_fp16_tflops": GPU_DENSE_FP16_TC_TFLOPS,
+                "dense_peak_fp32_tflops": GPU_DENSE_FP32_TFLOPS,
+                "peak_bw_gbs": GPU_PEAK_MEM_BW_GBS,
+                "ridge_point_flop_b": GPU_RIDGE_POINT_FLOP_B,
+                "n": 0,
+                "timestamp": now_iso,
+            }
+        else:
+            gpu_bw_gbs = ram_bw_gbs = gpu_bw_pct = ram_bw_pct = None
+            if eff_dec and eff_dec > 0:
+                gpu_bw_gbs = round(float(eff_dec) * rprof["gpu_bytes_per_tok_gb"], 2)
+                ram_bw_gbs = round(float(eff_dec) * rprof["ram_bytes_per_tok_gb"], 2)
+                gpu_bw_pct = round(min(100.0, (gpu_bw_gbs / GPU_PEAK_MEM_BW_GBS) * 100.0), 1)
+                ram_bw_pct = round(min(100.0, (ram_bw_gbs / SYS_RAM_PEAK_BW_GBS) * 100.0), 1) if rprof["ram_bytes_per_tok_gb"] > 0 else 0.0
+            bw_sub = (
+                f"GPU {gpu_bw_gbs}/{GPU_PEAK_MEM_BW_GBS} GB/s · RAM {ram_bw_gbs}/{SYS_RAM_PEAK_BW_GBS} GB/s"
+                if gpu_bw_gbs is not None
+                else f"GPU peak {GPU_PEAK_MEM_BW_GBS} GB/s · DDR5 {SYS_RAM_PEAK_BW_GBS} GB/s"
+            )
+            mem_bw_kpi = {
+                "value": gpu_bw_pct,
+                "unit": "%",
+                "tag": "estimated" if gpu_bw_pct is not None else "na",
+                "sub": bw_sub,
+                "gpu_bw_pct": gpu_bw_pct,
+                "gpu_est_gbs": gpu_bw_gbs,
+                "gpu_peak_gbs": GPU_PEAK_MEM_BW_GBS,
+                "ram_bw_pct": ram_bw_pct,
+                "ram_est_gbs": ram_bw_gbs,
+                "ram_peak_gbs": SYS_RAM_PEAK_BW_GBS,
+                "nvml_mem_ctrl_pct": hw.get("mem_ctrl_util_pct") if eng_online else None,
+                "n": n_turns,
+                "timestamp": scope_ts,
+                **({"reason": "No decode throughput in scope"} if gpu_bw_pct is None else {}),
+            }
 
-        arith_intensity = round((2.0 * rprof["active_params_b"]) / rprof["total_bytes_per_tok_gb"], 2)
-        ai_formula = f"2 × {rprof['active_params_b']}B / {rprof['total_bytes_per_tok_gb']} GB/tok"
-        ai_kpi = {
-            "value": arith_intensity,
-            "unit": "FLOP/B",
-            "tag": "estimated",
-            "sub": f"{ai_formula} · Ridge {GPU_RIDGE_POINT_FLOP_B} (dense {GPU_DENSE_FP16_TC_TFLOPS} TFLOPS)",
-            "formula": ai_formula,
-            "model_profile": profile_name,
-            "dense_peak_fp16_tflops": GPU_DENSE_FP16_TC_TFLOPS,
-            "dense_peak_fp32_tflops": GPU_DENSE_FP32_TFLOPS,
-            "peak_bw_gbs": GPU_PEAK_MEM_BW_GBS,
-            "ridge_point_flop_b": GPU_RIDGE_POINT_FLOP_B,
-            "n": 0,
-            "timestamp": now_iso,
-        }
+            arith_intensity = round((2.0 * rprof["active_params_b"]) / rprof["total_bytes_per_tok_gb"], 2)
+            ai_formula = f"2 × {rprof['active_params_b']}B / {rprof['total_bytes_per_tok_gb']} GB/tok"
+            ai_kpi = {
+                "value": arith_intensity,
+                "unit": "FLOP/B",
+                "tag": "estimated",
+                "sub": f"{ai_formula} · Ridge {GPU_RIDGE_POINT_FLOP_B} (dense {GPU_DENSE_FP16_TC_TFLOPS} TFLOPS)",
+                "formula": ai_formula,
+                "model_profile": profile_name,
+                "dense_peak_fp16_tflops": GPU_DENSE_FP16_TC_TFLOPS,
+                "dense_peak_fp32_tflops": GPU_DENSE_FP32_TFLOPS,
+                "peak_bw_gbs": GPU_PEAK_MEM_BW_GBS,
+                "ridge_point_flop_b": GPU_RIDGE_POINT_FLOP_B,
+                "n": 0,
+                "timestamp": now_iso,
+            }
 
         tok_per_j = summary["tokens_per_joule"]
         cost_1m = summary["cost_per_1m_usd"]
@@ -2157,6 +2368,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         result: dict[str, Any] = {
             "config_hash": cfg_hash,
             "backend_type": backend_info.get("backend_type") or "unknown",
+            "model_name": active_model,
             "context_limit": ctx_limit,
             "context_limit_display": ctx_limit if ctx_limit is not None else "N/A",
             "context_limit_source": ctx_source,
@@ -2168,6 +2380,8 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
             "cost_per_kwh": kwh_rate,
             "sample_runs": n_turns,
             "engine_online": eng_online,
+            "gpu_energy_j": summary["gpu_energy_j"],
+            "cpu_energy_j": summary["cpu_energy_j"],
             "cpu_power_status": cpu_info["cpu_power_status"],
             "cpu_power_source": cpu_info["cpu_power_source"],
             "cpu_power_reason": cpu_info["cpu_power_reason"],
@@ -2206,7 +2420,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                 "truncated_pct": summary["truncated_pct"],
             },
             "offload": _build_offload_snapshot(
-                hw, eng, active_engine=_get_active_engine(), engine_config=eng_cfg, engine_online=eng_online
+                hw, eng, active_engine=active_backend_type, engine_config=eng_cfg, engine_online=eng_online
             ),
             "ridge_point_flop_b": GPU_RIDGE_POINT_FLOP_B,
             "gpu_dense_fp16_tflops": GPU_DENSE_FP16_TC_TFLOPS,
@@ -2356,12 +2570,11 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
     async def api_offload() -> dict[str, Any]:
         eng = await _safe_engine_metrics()
         backend_info = _redact_dict(deps.get_backend_info() or {}, log_prompt_content=True, redact_paths=True)
-        engine_alive = backend_info.get("engine_alive")
-        eng_online = engine_alive if isinstance(engine_alive, bool) else (eng.get("status") == "online")
+        eng_online = _resolve_engine_online(backend_info, eng, store.last_turn())
         return _build_offload_snapshot(
             store.latest_hardware(),
             eng,
-            active_engine=_get_active_engine(),
+            active_engine=backend_info.get("backend_type") or _get_active_engine(),
             engine_config=_get_engine_config(),
             engine_online=eng_online,
         )
@@ -2386,7 +2599,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
 
     @router.get("/api/runs", dependencies=[Depends(_dep_require_read_auth)])
     async def api_runs() -> dict[str, Any]:
-        items = await asyncio.to_thread(list_run_records, _get_runs_dir())
+        items = await asyncio.to_thread(_list_runs_with_turns, _get_runs_dir())
         slo_prof = _get_slo_profile()
         kwh = _get_cost_per_kwh()
         compact = []
@@ -2418,7 +2631,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
     @router.get("/api/runs/{run_id}", dependencies=[Depends(_dep_require_read_auth)])
     async def api_run_detail(run_id: str) -> dict[str, Any]:
         safe_id = _validate_run_id(run_id)
-        rec = await asyncio.to_thread(load_run_record, _get_runs_dir(), safe_id)
+        rec = await asyncio.to_thread(_load_run_with_turns, _get_runs_dir(), safe_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Run '{safe_id}' not found")
         return _redact_dict(rec, log_prompt_content=deps.log_prompt_content, redact_paths=True)
@@ -2430,8 +2643,8 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         safe_a = _validate_run_id(a)
         safe_b = _validate_run_id(b)
         runs_dir = _get_runs_dir()
-        ra = await asyncio.to_thread(load_run_record, runs_dir, safe_a)
-        rb = await asyncio.to_thread(load_run_record, runs_dir, safe_b)
+        ra = await asyncio.to_thread(_load_run_with_turns, runs_dir, safe_a)
+        rb = await asyncio.to_thread(_load_run_with_turns, runs_dir, safe_b)
         if ra is None or rb is None:
             raise HTTPException(status_code=404, detail="One or both run IDs not found")
         slo_prof = _get_slo_profile()
@@ -2598,7 +2811,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
             raise HTTPException(status_code=400, detail="Expected JSON object")
         runs_dir = _get_runs_dir()
         with rstate["runs_lock"]:
-            rec = load_run_record(runs_dir, safe_id)
+            rec = _load_run_with_turns(runs_dir, safe_id)
             if rec is None:
                 raise HTTPException(status_code=404, detail=f"Run '{safe_id}' not found")
             status = str(body.get("status", "finished"))
@@ -2619,6 +2832,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                 wall_window_s=wall_s,
             )
             save_run_record(runs_dir, rec)
+            _clear_sidecar_turns(runs_dir, safe_id)
         if _get_active_run_id() == safe_id and body.get("deactivate", False):
             _set_active_run_id(None)
         return _redact_dict(rec, log_prompt_content=deps.log_prompt_content, redact_paths=True)
@@ -2630,7 +2844,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
         turn_id = body.get("turn_id")
         runs_dir = _get_runs_dir()
         with rstate["runs_lock"]:
-            rec = load_run_record(runs_dir, safe_id)
+            rec = _load_run_with_turns(runs_dir, safe_id)
             if rec is None:
                 raise HTTPException(status_code=404, detail=f"Run '{safe_id}' not found")
             turns = rec.get("turns") or []
@@ -2653,6 +2867,7 @@ def create_dashboard_router(deps: DashboardDeps) -> APIRouter:
                 wall_window_s=rec.get("wall_window_s"),
             )
             save_run_record(runs_dir, rec)
+            _clear_sidecar_turns(runs_dir, safe_id)
         return {"ok": True, "turn_id": target.get("turn_id"), "summary": rec["summary"]}
 
     # ------------------------------------------------------------------

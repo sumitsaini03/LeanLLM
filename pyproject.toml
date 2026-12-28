@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "leanllm"
-version = "0.1.1"
+version = "0.1.2"
 description = "One local gateway and truthful telemetry layer for llama.cpp, Ollama, and OpenAI-compatible LLM servers on constrained GPUs."
 readme = "README.md"
 license = {text = "Apache-2.0"}

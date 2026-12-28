@@ -26,11 +26,11 @@ curl -fsSL https://raw.githubusercontent.com/sumitsaini03/LeanLLM/master/install
 
 ```bash
 # Manual (pipx) / Developer (editable)
-pipx install "leanllm[gpu] @ git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.1"
+pipx install "leanllm[gpu] @ git+https://github.com/sumitsaini03/LeanLLM.git@v0.1.2"
 pip install -e ".[dev,gpu]"
 ```
 
-Installer flags: `-Ref`/`--ref <tag>` (`v0.1.1`), `-Gpu`/`--gpu`, `-NoGpu`/`--no-gpu`, `-Local`/`--local`, `-Force`/`--force`, `-DryRun`/`--dry-run`.
+Installer flags: `-Ref`/`--ref <tag>` (`v0.1.2`), `-Gpu`/`--gpu`, `-NoGpu`/`--no-gpu`, `-Local`/`--local`, `-Force`/`--force`, `-DryRun`/`--dry-run`.
 
 ---
 
@@ -108,18 +108,24 @@ All routes enforce `Host`/`Origin` checks (`403`, no wildcard CORS). Non-loopbac
 
 ---
 
-## Live Ollama Benchmark (`qwen2.5:1.5b` @ 32K, 100% GPU)
+## Live Ollama Benchmark (`qwen2.5:1.5b` @ 32K, 100% GPU — `v0.1.2`)
 
-Tested on RTX 3050 6 GB (`OLLAMA_CONTEXT_LENGTH=32768`, Ollama `0.40.2`, `Q4_K_M`, `size_vram: 2,115,732,766` B / 100% GPU, `config_hash: 0b86a86045b10e2d`).
+Tested on RTX 3050 6 GB (`OLLAMA_CONTEXT_LENGTH=32768`, Ollama `0.40.2`, `Q4_K_M`, `size_vram: 2,115,732,766` B / 100% GPU, `run_id: 20261228T103105Z-v012-v3-ollama-qwen25-15b`).
 
-![LeanLLM dashboard showing the 60-turn qwen2.5:1.5b Ollama run at 32K context](docs/assets/qwen25-1.5b-hero.png)
+![LeanLLM v0.1.2 live dashboard showing qwen2.5:1.5b with 12/12 supported KPIs populated](docs/assets/v012-qwen25-1.5b-hero.png)
 
-| Run | Summary |
-|---|---|
-| **10 diverse prompts** (`20261227T012708Z`) | `10/10` HTTP `200`, TTFT P50 `69.0 ms` / P95 `340.8 ms`, ITL P50 `9.48 ms` / P95 `10.59 ms`, tool `1/1` (`100%`), graded `2/3` (`66.7%`), native `/api/chat` & `/api/generate` default NDJSON `done: true` |
-| **60-turn session** (`20261227T012715Z`) | `60/60` HTTP `200`, `0` errors, `0` trunc, `908 → 24,594` prompt tok (**`97.39%`** prefix cache hit), TTFT P50 `320.44 ms` / P95 `480.45 ms`, ITL P50 `12.70 ms`, non-tool decode `81.13 tok/s`, tools **`6/6 (100%)`**, code **`3/4`**, VRAM `3,399 MiB` max, commit min `6.53 GiB`, GPU energy `2,203.15 J` (`n=10`, `43.03 s`) |
+| KPI / Check | `v0.1.1` | `v0.1.2` Live (`qwen2.5:1.5b`, `22` turns) |
+|---|---|---|
+| **Scope & online** | `engine_online: false` / `stale` | `model qwen2.5:1.5b · engine online · ctx 32,768` (`0` stale) |
+| **Goodput / SLO** | `N/A` / `N/A` | **`55.89 tok/s`** (`Measured`) / **`100.0%`** (`22/22`, `Measured`) |
+| **Prefix cache hit** | `N/A` (`cache_n` dropped) | **`97.9%`** (`34,557/35,308 tok`, `prompt_n` `751`, `0` violations) |
+| **Prefill / Decode** | `N/A` / `86.4 tok/s` | **`294.7 tok/s`** / **`119.5 tok/s`** (`Measured`) |
+| **TTFT / ITL P99** | `505.9 ms` / `16.81 ms` | **`294.1 ms`** / **`18.27 ms/tok`** (`Measured`) |
+| **Cost / Tokens per J** | `N/A` / `N/A` | **`$0.0153/1M`** / **`1.8189 tok/J`** (`165.48 J` GPU, `50.08 J` CPU) |
+| **PCIe / Roofline** | `N/A` / wrong `qwen4` fallback | **`0.03–0.06%` (`Live`)** / **`70.4%`**, **`3.11 FLOP/B`** (`qwen2.5:1.5b`) |
+| **Quality / `PERF-1`** | `3/4` code, `6/6` tool (`60t`) | **`4/4` (`100%`)** task, **`2/2` (`100%`)** tool, `0` trunc, `O(1)` `.turns.jsonl` |
 
-*(Full 10-prompt/18-KPI table & caveats in commit `98fa3df`; [full-height screenshot](docs/assets/qwen25-1.5b-full.png). Note: `v0.1.2` candidates — add `qwen2.5:1.5b` roofline profile, map Ollama OpenAI `cached_tokens` → `cache_n`, and add live Ollama `/metrics` online label.)*
+*(The 6 `llama.cpp`/drafter/baseline-only tiles stay truthfully `N/A`: queue delay, batch size, KV util, preemption, spec accept, quant acc. loss. [Offload & Run Compare screenshot](docs/assets/v012-qwen25-1.5b-offload-compare.png). Previous 60-turn `qwen2.5:1.5b` run: `98fa3df`, [full screenshot](docs/assets/qwen25-1.5b-full.png).)*
 
 ---
 
@@ -127,7 +133,7 @@ Tested on RTX 3050 6 GB (`OLLAMA_CONTEXT_LENGTH=32768`, Ollama `0.40.2`, `Q4_K_M
 
 Tested on **Windows**, RTX 3050 6 GB (driver `621.40`), Ryzen 5 7235HS, 24 GB RAM, `llama.cpp b13604` (`eab7ba7ff`), `Ollama 0.40.2` (`smollm2:135m`), Python `3.14.6` (CI: Ubuntu & Windows × Python `3.11`/`3.12`).
 
-- **G1–G8 all `PASS`** (with negative controls): **164/164** tests (`v0.1.1` CI [`52029288997`](https://github.com/sumitsaini03/LeanLLM/actions/runs/52029288997) green), G2 live `llama.cpp` + `Ollama` + fake OpenAI, G3 fake P95 `5.60 ms` / live parity `4.87%`, G4 33/33 route matrix & `0` secrets, G5 60t (`27,449` tok, P95 `6.91 s`, `6/6` tools, `3/4` code = direct), G6 `56K`→`400` / compaction→`200` (`PIN_G6=OMEGA-900`), G7 2h soak (`7,371 s`, `31` cycles, `530` turns, `-0.61%` drift, `3.41 GB` commit min, `7/7` sensors), G8 fresh `pipx` install (`v0.1.0-rc2`, 14/14).
+- **G1–G8 all `PASS`** (with negative controls): **174/174** tests (`v0.1.1` CI [`52029288997`](https://github.com/sumitsaini03/LeanLLM/actions/runs/52029288997) green; `v0.1.2` KPI fixes verified locally), G2 live `llama.cpp` + `Ollama` + fake OpenAI, G3 fake P95 `5.60 ms` / live parity `4.87%`, G4 33/33 route matrix & `0` secrets, G5 60t (`27,449` tok, P95 `6.91 s`, `6/6` tools, `3/4` code = direct), G6 `56K`→`400` / compaction→`200` (`PIN_G6=OMEGA-900`), G7 2h soak (`7,371 s`, `31` cycles, `530` turns, `-0.61%` drift, `3.41 GB` commit min, `7/7` sensors), G8 fresh `pipx` install (`v0.1.0-rc2`, 14/14).
 - **`UNTESTED`:** live remote vLLM/Kaggle endpoint (local stub only); T5 `-cms 2048` (not triggered: `0` cache drops).
 - **Known limits:** 2h soak peak VRAM hit `5,757.2 MiB` (0 OOM, under 6,144 MiB cap, above 5,600 MiB tuning margin); auth-protected `llama.cpp /health` shows `context_limit: null` until turn 1; 6 pre-fix personal-path hits remain in historic commits `63618fc`/`84ee873` (removed from `HEAD`).
 
